@@ -71,6 +71,8 @@ def validate_config(cfg: dict) -> dict:
     if cfg.get('project_root') is not None:
         proj = _abs_path(cfg['project_root'], 'project_root')
         require(proj.is_dir(), f'project_root 目录不存在: {proj}')
+    if cfg.get('sync_parent_project') is not None:
+        require(isinstance(cfg['sync_parent_project'], bool), 'sync_parent_project 必须为布尔值')
 
     code_dir = _abs_path(cfg.get('code_dir'), 'code_dir')
     require(code_dir.is_dir(), f'code_dir 目录不存在: {code_dir}')

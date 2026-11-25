@@ -64,9 +64,11 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument('--root', required=True)
     p_init.add_argument('--config', required=True)
     p_init.add_argument('--authorization', default='')
+    p_init.add_argument('--no-project-sync', action='store_true')
 
     p_audit = sub.add_parser('audit', help='执行患者/分组划分防泄漏审计（训练前必过）')
     p_audit.add_argument('--root', required=True)
+    p_audit.add_argument('--no-project-sync', action='store_true')
 
     p_run = sub.add_parser('run', help='执行单次受管训练并登记结果与耗时')
     p_run.add_argument('--root', required=True)
@@ -74,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument('--seed', type=int, required=True)
     p_run.add_argument('--phase', choices=('screening', 'formal'), default='formal')
     p_run.add_argument('--command-json', default=None)
+    p_run.add_argument('--no-project-sync', action='store_true')
 
     p_rev = sub.add_parser('revise', help='实验不理想时修订路线、实验条目并同步更新计划书')
     p_rev.add_argument('--root', required=True)
@@ -84,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument('--plan-file', default=None)
     p_rev.add_argument('--reusable-entries', default='')
     p_rev.add_argument('--invalidate-entries', default='')
+    p_rev.add_argument('--no-project-sync', action='store_true')
 
     p_status = sub.add_parser('status', help='查看当前路线、预算余额、有效验证结果与测试状态')
     p_status.add_argument('--root', default=None)
@@ -111,17 +115,20 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument('--qa-message-id', default=None)
     p_chk.add_argument('--verdict-token-file', default=None)
     p_chk.add_argument('--legacy-unverified', action='store_true')
+    p_chk.add_argument('--no-project-sync', action='store_true')
 
     p_frz = sub.add_parser('freeze', help='作者选定最终路线并冻结条目（此后禁止继续探索）')
     p_frz.add_argument('--root', required=True)
     p_frz.add_argument('--entries', default=None)
     p_frz.add_argument('--statement', default=None)
     p_frz.add_argument('--rebind-legacy', action='store_true')
+    p_frz.add_argument('--no-project-sync', action='store_true')
 
     p_test = sub.add_parser('test', help='对已冻结条目执行锁定测试集评估（仅报告，不回流选型）')
     p_test.add_argument('--root', required=True)
     p_test.add_argument('--entry', required=True)
     p_test.add_argument('--rationale', default='冻结最终路线后统一评估锁定测试集')
+    p_test.add_argument('--no-project-sync', action='store_true')
 
     p_rec = sub.add_parser('reconcile-test', help='显式和解中断的 in_flight 锁定测试记录（fail-closed）')
     p_rec.add_argument('--root', required=True)
@@ -129,7 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument('--test-id', default=None)
     p_rec.add_argument('--reason', default='')
     p_rec.add_argument('--confirm-remote-terminated', action='store_true')
-    p_rec.add_argument('--remote-terminal-receipt', default=None)
+    p_rec.add_argument('--remote-terminal-receipt', action='append', default=None)
+    p_rec.add_argument('--no-project-sync', action='store_true')
 
     p_fin = sub.add_parser('finalize', help='定稿收口：校验锁定测试完整并生成终版报告（此后禁止新评估）')
     p_fin.add_argument('--root', required=True)
@@ -137,25 +145,34 @@ def main(argv: list[str] | None = None) -> int:
     p_fin.add_argument('--no-rework', action='store_true')
     p_fin.add_argument('--allow-incomplete-test-reason', default=None)
     p_fin.add_argument('--approved-by', default=None)
+    p_fin.add_argument('--no-project-sync', action='store_true')
+
+    p_sync = sub.add_parser('sync-project', help='显式将课题状态同步至父项目 PROJECT.md 与 01_analysis/README.md')
+    p_sync.add_argument('--root', default=None)
+    p_sync.add_argument('--study', default=None)
+    p_sync.add_argument('--project-root', default=None)
+    p_sync.add_argument('--note', default='显式同步课题状态至项目总索引')
+    p_sync.add_argument('--mark-rework', action='store_true')
 
     p_exp = sub.add_parser('export', help='导出 report.md 与 report.json')
     p_exp.add_argument('--root', required=True)
 
     args = parser.parse_args(argv)
     try:
-        if args.action in ('status', 'snapshot'):
+        if args.action in ('status', 'snapshot', 'sync-project'):
             root = _resolve_study_root(args.root, args.study, args.project_root)
         else:
             root = safe_path(args.root)
 
         if args.action == 'init':
-            res = study.init(root, Path(args.config), args.authorization)
+            res = study.init(root, Path(args.config), args.authorization, no_project_sync=bool(args.no_project_sync))
         elif args.action == 'audit':
-            res = study.audit(root)
+            res = study.audit(root, no_project_sync=bool(args.no_project_sync))
         elif args.action == 'run':
             res = study.run_entry(
                 root, args.entry, args.seed, args.phase,
                 Path(args.command_json) if args.command_json else None,
+                no_project_sync=bool(args.no_project_sync),
             )
         elif args.action == 'revise':
             res = study.revise_route(
@@ -166,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan_file=Path(args.plan_file) if args.plan_file else None,
                 reusable_entries=_csv_list(args.reusable_entries),
                 invalidate_entries=_csv_list(args.invalidate_entries),
+                no_project_sync=bool(args.no_project_sync),
             )
         elif args.action == 'status':
             res = study.status(root)
@@ -188,17 +206,23 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.action == 'freeze':
             entries_list = _csv_list(args.entries) if args.entries else None
-            res = study.freeze(root, entries_list, args.statement, rebind_legacy=bool(args.rebind_legacy))
+            res = study.freeze(
+                root, entries_list, args.statement,
+                rebind_legacy=bool(args.rebind_legacy),
+                no_project_sync=bool(args.no_project_sync),
+            )
         elif args.action == 'test':
-            res = study.run_test(root, args.entry, args.rationale)
+            res = study.run_test(root, args.entry, args.rationale, no_project_sync=bool(args.no_project_sync))
         elif args.action == 'reconcile-test':
+            receipts = [Path(p) for p in args.remote_terminal_receipt] if args.remote_terminal_receipt else None
             res = study.reconcile_test(
                 root,
                 entry_id=args.entry,
                 test_id=args.test_id,
                 reason=args.reason,
                 confirm_remote_terminated=bool(args.confirm_remote_terminated),
-                remote_terminal_receipt=Path(args.remote_terminal_receipt) if args.remote_terminal_receipt else None,
+                remote_terminal_receipt=receipts,
+                no_project_sync=bool(args.no_project_sync),
             )
         elif args.action == 'finalize':
             res = study.finalize_study(
@@ -207,7 +231,10 @@ def main(argv: list[str] | None = None) -> int:
                 mark_rework=not args.no_rework,
                 allow_incomplete_test_reason=args.allow_incomplete_test_reason,
                 approved_by=args.approved_by,
+                no_project_sync=bool(args.no_project_sync),
             )
+        elif args.action == 'sync-project':
+            res = study.sync_project(root, note=args.note, mark_rework=bool(args.mark_rework))
         else:
             res = study.export_report(root)
 

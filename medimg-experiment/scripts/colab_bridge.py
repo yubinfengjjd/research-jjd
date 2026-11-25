@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import hashlib
 import json
 import os
@@ -120,6 +121,19 @@ def _norm_field(name: str) -> str:
     return re.sub(r'[\s\-]+', '_', cleaned)
 
 
+_PHI_VALUE_RES = (
+    re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'),
+    re.compile(r'\b\d{3}-\d{2}-\d{4}\b'),
+)
+
+
+def _check_phi_value(val, path_label: str) -> None:
+    if isinstance(val, str) and val:
+        for rx in _PHI_VALUE_RES:
+            if rx.search(val):
+                raise GateError(f'检测到疑似 PHI 敏感值，已拒绝导入: file={path_label}')
+
+
 def _scan_json_obj_for_phi(obj, path_label: str) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -129,29 +143,54 @@ def _scan_json_obj_for_phi(obj, path_label: str) -> None:
     elif isinstance(obj, list):
         for item in obj:
             _scan_json_obj_for_phi(item, path_label)
+    else:
+        _check_phi_value(obj, path_label)
+
+
+def _scan_tabular_stream(fh, delim: str, fname: str) -> None:
+    reader = csv.reader(fh, delimiter=delim)
+    header = next(reader, None)
+    if header:
+        for col in header:
+            if _norm_field(col) in PHI_COLUMNS:
+                raise GateError(f'检测到疑似 PHI 敏感列，已拒绝导入: file={fname}, column={col}')
+    for row_idx, row in enumerate(reader, start=2):
+        for cell in row:
+            _check_phi_value(cell, f'{fname}:L{row_idx}')
+
+
+def _scan_jsonl_stream(fh, fname: str) -> None:
+    for idx, line in enumerate(fh, start=1):
+        if not line.strip():
+            continue
+        _scan_json_obj_for_phi(json.loads(line), f'{fname}:L{idx}')
 
 
 def scan_file_for_phi(file_path: Path) -> None:
-    suffix = file_path.suffix.lower()
-    if suffix in ('.csv', '.tsv'):
-        delim = '\t' if suffix == '.tsv' else ','
-        with file_path.open('r', encoding='utf-8-sig', newline='') as fh:
-            reader = csv.reader(fh, delimiter=delim)
-            header = next(reader, None)
-            if header:
-                for col in header:
-                    if _norm_field(col) in PHI_COLUMNS:
-                        raise GateError(f'检测到疑似 PHI 敏感列，已拒绝导入: file={file_path.name}, column={col}')
-    elif suffix == '.jsonl':
-        with file_path.open('r', encoding='utf-8-sig') as fh:
-            for idx, line in enumerate(fh, start=1):
-                if not line.strip():
-                    continue
-                obj = json.loads(line)
-                _scan_json_obj_for_phi(obj, f'{file_path.name}:L{idx}')
-    elif suffix == '.json':
-        obj = read_json(file_path)
-        _scan_json_obj_for_phi(obj, file_path.name)
+    lower = file_path.name.lower()
+    is_gz = lower.endswith('.gz')
+    inner = lower[:-3] if is_gz else lower
+    opener = (lambda p: gzip.open(p, 'rt', encoding='utf-8-sig', newline='')) if is_gz else (
+        lambda p: p.open('r', encoding='utf-8-sig', newline=''))
+    try:
+        if inner.endswith(('.csv', '.tsv')):
+            with opener(file_path) as fh:
+                _scan_tabular_stream(fh, '\t' if inner.endswith('.tsv') else ',', file_path.name)
+        elif inner.endswith('.jsonl'):
+            with opener(file_path) as fh:
+                _scan_jsonl_stream(fh, file_path.name)
+        elif inner.endswith('.json'):
+            with opener(file_path) as fh:
+                _scan_json_obj_for_phi(json.load(fh), file_path.name)
+        elif is_gz:
+            # Fail closed on corrupt gzip archives even if inner extension is unknown.
+            with gzip.open(file_path, 'rb') as fh:
+                while fh.read(1 << 16):
+                    pass
+    except GateError:
+        raise
+    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GateError(f'产物文件损坏或不可解析（fail-closed）: file={file_path.name}: {exc}') from exc
 
 
 def _safe_rel_child(base: Path, rel_name: str) -> Path:
@@ -163,7 +202,29 @@ def _safe_rel_child(base: Path, rel_name: str) -> Path:
     return cand
 
 
-def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path) -> dict:
+def _verify_doc_identity(doc: dict, label: str, expected: dict, require_remote_id: bool = False) -> str | None:
+    rem_id = doc.get('remote_run_id')
+    exp_rem = expected.get('remote_run_id')
+    if exp_rem is not None:
+        if require_remote_id or rem_id is not None:
+            require(rem_id == exp_rem,
+                    f'{label} 的 remote_run_id ({rem_id}) 与预期 ({exp_rem}) 不一致，拒绝导入陈旧/错配远端产物')
+    for key, alt in (('run_id', None), ('entry_id', 'entry'), ('split', None)):
+        exp_v = expected.get(key)
+        if not exp_v:
+            continue
+        actual_v = doc.get(key) if doc.get(key) is not None else (doc.get(alt) if alt else None)
+        if actual_v is not None:
+            require(str(actual_v) == str(exp_v),
+                    f'{label} 的 {key} ({actual_v}) 与预期 ({exp_v}) 不一致')
+    if expected.get('seed') is not None and doc.get('seed') is not None:
+        require(int(doc['seed']) == int(expected['seed']),
+                f'{label} 的 seed ({doc["seed"]}) 与预期 ({expected["seed"]}) 不一致')
+    return str(rem_id) if isinstance(rem_id, str) and rem_id.strip() else None
+
+
+def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path,
+                           expected_identity: dict | None = None) -> dict:
     ingest_dir = safe_path(ingest_dir)
     manifest_path = safe_path(manifest_path)
     out_dir = safe_path(out_dir)
@@ -172,6 +233,25 @@ def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path)
 
     manifest = read_json(manifest_path)
     require(isinstance(manifest, dict), 'manifest.json 必须为 JSON 对象')
+
+    expected = dict(expected_identity or {})
+    resolved_remote_id = _verify_doc_identity(
+        manifest, 'manifest.json', expected,
+        require_remote_id=bool(expected.get('explicit_remote_run_id')),
+    )
+    if resolved_remote_id and not expected.get('remote_run_id'):
+        expected['remote_run_id'] = resolved_remote_id
+
+    for sidecar_name in ('status.json', 'result.json'):
+        sidecar = ingest_dir / sidecar_name
+        if sidecar.is_file():
+            sdoc = read_json(sidecar)
+            require(isinstance(sdoc, dict), f'{sidecar_name} 必须为 JSON 对象')
+            _verify_doc_identity(sdoc, sidecar_name, expected,
+                                 require_remote_id=bool(expected.get('explicit_remote_run_id')))
+            s_state = str(sdoc.get('state') or '').strip().lower()
+            if s_state and s_state != 'completed':
+                raise GateError(f'{sidecar_name} 报告远端未完成 (state={s_state})')
 
     remote_state = str(manifest.get('state', 'completed')).strip().lower()
     if remote_state in ('failed', 'error', 'timed_out', 'cancelled', 'aborted'):
@@ -185,70 +265,74 @@ def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path)
     require(isinstance(entries, list), 'manifest.files 必须为列表或对象')
 
     ingested_names: list[str] = []
-    for item in entries:
-        require(isinstance(item, dict), 'manifest.files 元素必须为对象')
-        name = item.get('name')
-        expected_sha = item.get('sha256')
-        require(isinstance(expected_sha, str) and len(expected_sha) == 64,
-                f'manifest 文件 {name} 缺少 64 位 SHA-256 校验值')
-        dest_file = _safe_rel_child(out_dir, name)
-        dest_file.parent.mkdir(parents=True, exist_ok=True)
+    written_files: list[Path] = []
+    try:
+        for item in entries:
+            require(isinstance(item, dict), 'manifest.files 元素必须为对象')
+            name = item.get('name')
+            expected_sha = item.get('sha256')
+            require(isinstance(expected_sha, str) and len(expected_sha) == 64,
+                    f'manifest 文件 {name} 缺少 64 位 SHA-256 校验值')
+            dest_file = _safe_rel_child(out_dir, name)
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
 
-        chunks = item.get('chunks')
-        if chunks is not None:
-            require(isinstance(chunks, list) and len(chunks) >= 1, f'文件 {name} 的 chunks 必须为非空列表')
-            hasher = hashlib.sha256()
-            total_size = 0
-            tmp_dest = dest_file.with_name(dest_file.name + '.' + uuid.uuid4().hex + '.tmp')
-            try:
-                with tmp_dest.open('wb') as out_fh:
-                    for ch_name in chunks:
-                        ch_path = _safe_rel_child(ingest_dir, ch_name)
-                        require(ch_path.is_file(), f'缺少分片文件: {ch_name}')
-                        ch_size = ch_path.stat().st_size
-                        require(ch_size < MAX_CHUNK_BYTES,
-                                f'分片文件 {ch_name} 超出 <2.0 MB 上限 ({ch_size} >= {MAX_CHUNK_BYTES} bytes)')
-                        data = ch_path.read_bytes()
-                        total_size += len(data)
-                        hasher.update(data)
-                        out_fh.write(data)
-                actual_sha = hasher.hexdigest()
-                require(actual_sha == expected_sha.lower(),
-                        f'重组文件 {name} SHA-256 校验失败: expected={expected_sha[:12]}, actual={actual_sha[:12]}')
-                os.replace(tmp_dest, dest_file)
-            except BaseException:
-                if tmp_dest.exists():
+            chunks = item.get('chunks')
+            if chunks is not None:
+                require(isinstance(chunks, list) and len(chunks) >= 1, f'文件 {name} 的 chunks 必须为非空列表')
+                hasher = hashlib.sha256()
+                tmp_dest = dest_file.with_name(dest_file.name + '.' + uuid.uuid4().hex + '.tmp')
+                try:
+                    with tmp_dest.open('wb') as out_fh:
+                        for ch_name in chunks:
+                            ch_path = _safe_rel_child(ingest_dir, ch_name)
+                            require(ch_path.is_file(), f'缺少分片文件: {ch_name}')
+                            ch_size = ch_path.stat().st_size
+                            require(ch_size < MAX_CHUNK_BYTES,
+                                    f'分片文件 {ch_name} 超出 <2.0 MB 上限 ({ch_size} >= {MAX_CHUNK_BYTES} bytes)')
+                            data = ch_path.read_bytes()
+                            hasher.update(data)
+                            out_fh.write(data)
+                    actual_sha = hasher.hexdigest()
+                    require(actual_sha == expected_sha.lower(),
+                            f'重组文件 {name} SHA-256 校验失败: expected={expected_sha[:12]}, actual={actual_sha[:12]}')
+                    os.replace(tmp_dest, dest_file)
+                except BaseException:
                     tmp_dest.unlink(missing_ok=True)
-                raise
-        else:
-            src_file = _safe_rel_child(ingest_dir, name)
-            require(src_file.is_file(), f'缺少远端产物文件: {name}')
-            fsize = src_file.stat().st_size
-            require(fsize <= MAX_FILE_BYTES,
-                    f'单文件 {name} 超出 <=2.9 MB 上限 ({fsize} > {MAX_FILE_BYTES} bytes)')
-            actual_sha = sha256_file(src_file)
-            require(actual_sha == expected_sha.lower(),
-                    f'文件 {name} SHA-256 校验失败: expected={expected_sha[:12]}, actual={actual_sha[:12]}')
-            dest_file.write_bytes(src_file.read_bytes())
+                    raise
+            else:
+                src_file = _safe_rel_child(ingest_dir, name)
+                require(src_file.is_file(), f'缺少远端产物文件: {name}')
+                fsize = src_file.stat().st_size
+                require(fsize <= MAX_FILE_BYTES,
+                        f'单文件 {name} 超出 <=2.9 MB 上限 ({fsize} > {MAX_FILE_BYTES} bytes)')
+                actual_sha = sha256_file(src_file)
+                require(actual_sha == expected_sha.lower(),
+                        f'文件 {name} SHA-256 校验失败: expected={expected_sha[:12]}, actual={actual_sha[:12]}')
+                dest_file.write_bytes(src_file.read_bytes())
 
-        # Scan every ingested file for PHI columns before accepting it.
-        try:
+            written_files.append(dest_file)
             scan_file_for_phi(dest_file)
-        except BaseException:
-            dest_file.unlink(missing_ok=True)
-            raise
-        ingested_names.append(name)
+            if dest_file.name.lower() in ('result.json', 'status.json'):
+                _verify_doc_identity(read_json(dest_file), dest_file.name, expected,
+                                     require_remote_id=bool(expected.get('explicit_remote_run_id')))
+            ingested_names.append(name)
 
-    metrics = manifest.get('metrics')
-    if metrics is None and (out_dir / 'metrics.json').is_file():
-        m_doc = read_json(out_dir / 'metrics.json')
-        metrics = m_doc.get('metrics', m_doc)
-    require(isinstance(metrics, dict) and metrics, '远端产物缺少有效 metrics 字典')
+        metrics = manifest.get('metrics')
+        if metrics is None and (out_dir / 'metrics.json').is_file():
+            m_doc = read_json(out_dir / 'metrics.json')
+            metrics = m_doc.get('metrics', m_doc)
+        require(isinstance(metrics, dict) and metrics, '远端产物缺少有效 metrics 字典')
+    except BaseException:
+        for wf in written_files:
+            wf.unlink(missing_ok=True)
+        (out_dir / 'result.json').unlink(missing_ok=True)
+        raise
+
     return {
         'metrics': metrics,
         'artifacts': ingested_names,
         'notes': manifest.get('notes'),
-        'remote_run_id': manifest.get('remote_run_id'),
+        'remote_run_id': resolved_remote_id,
     }
 
 
@@ -263,17 +347,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--drive-manifest', default=None, help='manifest.json 路径（默认 <ingest-dir>/manifest.json）')
     parser.add_argument('--remote-run-id', default=None)
     parser.add_argument('--run-id', default=os.environ.get('ME_RUN_ID', ''))
-    parser.add_argument('--entry', default=os.environ.get('ME_ENTRY', ''))
+    parser.add_argument('--entry', default=os.environ.get('ME_ENTRY_ID') or os.environ.get('ME_ENTRY', ''))
     parser.add_argument('--seed', type=int, default=int(os.environ.get('ME_SEED', '0')))
-    parser.add_argument('--expect-train-val-sha256', default=None)
+    parser.add_argument('--expect-train-val-sha256', default=os.environ.get('ME_TRAIN_VAL_SPLIT_SHA256') or None)
     parser.add_argument('--expect-split-hash', default=os.environ.get('ME_SPLIT_HASH') or None)
     parser.add_argument('--simulate-remote-failure', action='store_true')
     args = parser.parse_args(argv)
 
     out_dir = safe_path(args.output_dir) if args.output_dir else Path.cwd()
     out_dir.mkdir(parents=True, exist_ok=True)
-    remote_run_id = args.remote_run_id or f'colab-{uuid.uuid4().hex[:10]}'
-    remote_exec_path = out_dir / 'remote_execution.json'
+    explicit_remote_id = bool(args.remote_run_id and args.remote_run_id.strip())
+    remote_run_id = args.remote_run_id.strip() if explicit_remote_id else f'colab-{uuid.uuid4().hex[:10]}'
+    remote_exec_path = out_dir / f'remote_execution_{args.seed}.json'
     remote_exec = {
         'provider': 'colab',
         'remote_run_id': remote_run_id,
@@ -288,9 +373,14 @@ def main(argv: list[str] | None = None) -> int:
     write_json(remote_exec_path, remote_exec)
 
     try:
-        if args.split == 'test':
+        if args.split == 'val':
+            require(bool(args.expect_train_val_sha256),
+                    '探索模式 (--split val) 必须提供 --expect-train-val-sha256 或环境变量 ME_TRAIN_VAL_SPLIT_SHA256')
+        else:
             me_phase = os.environ.get('ME_PHASE', '').strip()
             require(me_phase in ('', 'test'), f'非测试阶段 (ME_PHASE={me_phase}) 禁止使用 --split test')
+            require(bool(args.expect_split_hash),
+                    '测试模式 (--split test) 必须提供 --expect-split-hash 或环境变量 ME_SPLIT_HASH')
         split_raw = read_json(Path(args.split_file))
         staged_info = stage_split_bundle(
             split_raw,
@@ -304,8 +394,18 @@ def main(argv: list[str] | None = None) -> int:
 
         ingest_dir = safe_path(args.ingest_dir)
         manifest_path = safe_path(args.drive_manifest) if args.drive_manifest else (ingest_dir / 'manifest.json')
-        ingested = ingest_drive_artifacts(ingest_dir, manifest_path, out_dir)
-        final_remote_id = ingested.get('remote_run_id') or remote_run_id
+        ingested = ingest_drive_artifacts(
+            ingest_dir, manifest_path, out_dir,
+            expected_identity={
+                'remote_run_id': remote_run_id if explicit_remote_id else None,
+                'explicit_remote_run_id': explicit_remote_id,
+                'run_id': args.run_id or None,
+                'entry_id': args.entry or None,
+                'seed': args.seed,
+                'split': args.split,
+            },
+        )
+        final_remote_id = remote_run_id if explicit_remote_id else (ingested.get('remote_run_id') or remote_run_id)
 
         result_payload = {
             'metrics': ingested['metrics'],
@@ -335,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
                          ensure_ascii=False))
         return 0
     except Exception as exc:
+        (out_dir / 'result.json').unlink(missing_ok=True)
         remote_exec.update({
             'state': 'failed',
             'finished_at': timestamp(),

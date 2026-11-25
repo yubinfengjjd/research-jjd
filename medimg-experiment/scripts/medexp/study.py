@@ -730,6 +730,7 @@ def _compute_execution_snapshot(root: Path, cfg: dict, state: dict,
     core = {
         'route_id': route_id,
         'route_revision': route_revision,
+        'test_policy': cfg['test']['policy'],
         'code_identity_digest': code_identity['digest'],
         'config_sha256': config_sha256,
         'split_hash': split_identity['split_hash'],
@@ -744,6 +745,7 @@ def _compute_execution_snapshot(root: Path, cfg: dict, state: dict,
         'captured_at': timestamp(),
         'route_id': route_id,
         'route_revision': route_revision,
+        'test_policy': cfg['test']['policy'],
         'code_identity': code_identity,
         'code_sha256': code_identity['digest'],
         'config_sha256': config_sha256,
@@ -852,7 +854,7 @@ def _inspect_test_evidence(test_dir: Path | None, expected_paths: list[str] | No
                 if fpath == summary_path:
                     continue
                 any_child_files.add(str(fpath))
-                if fname == 'remote_execution.json':
+                if fname == 'remote_execution.json' or (fname.startswith('remote_execution_') and fname.endswith('.json')):
                     remote_exec_files.add(str(fpath))
                     landed_outputs.add(str(fpath))
                 elif fname == 'test.log':
@@ -899,14 +901,40 @@ def _read_remote_handles(remote_exec_files: list[str]) -> list[dict]:
         except Exception as exc:
             raise GateError(f'无法解析远端执行句柄 {p}（fail-closed）: {exc}') from exc
         require(isinstance(doc, dict), f'远端执行句柄必须为 JSON 对象: {p}')
+        seed_val = doc.get('seed')
+        if seed_val is None and p.name.startswith('remote_execution_') and p.name.endswith('.json'):
+            suffix_seed = p.name[len('remote_execution_'):-len('.json')]
+            seed_val = int(suffix_seed) if suffix_seed.lstrip('-').isdigit() else suffix_seed
+        seed_key = str(seed_val) if seed_val is not None else 'default'
         handles.append({
             'path': str(p),
             'provider': doc.get('provider'),
             'remote_run_id': doc.get('remote_run_id'),
+            'run_id': doc.get('run_id'),
+            'seed': seed_val,
+            'seed_key': seed_key,
             'state': str(doc.get('state') or 'unknown').strip().lower(),
             'raw': doc,
         })
     return handles
+
+
+def _remote_runs_by_seed(handles: list[dict]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for h in handles:
+        out[h['seed_key']] = {
+            'provider': h.get('provider'),
+            'remote_run_id': h.get('remote_run_id'),
+            'run_id': h.get('run_id'),
+            'seed': h.get('seed'),
+            'state': h.get('state'),
+            'path': h.get('path'),
+        }
+    return out
+
+
+def _should_sync_parent(cfg: dict, state: dict, no_project_sync: bool = False) -> bool:
+    return (not no_project_sync) and bool(cfg.get('sync_parent_project', True)) and bool(state.get('sync_parent_project', True))
 
 
 def _check_environment(cfg: dict) -> dict:
@@ -1029,7 +1057,8 @@ def _summarize_entry_runs(root: Path, cfg: dict, entry_id: str, route_revision: 
 # 1. init
 # ---------------------------------------------------------------------------
 
-def init(root: Path, config_path: Path, authorization: str | None = None) -> dict:
+def init(root: Path, config_path: Path, authorization: str | None = None,
+         *, no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     require(not root.exists(), f'实验输出目录已存在，请使用全新目录: {root}')
     cfg = validate_config(read_json(config_path))
@@ -1038,6 +1067,7 @@ def init(root: Path, config_path: Path, authorization: str | None = None) -> dic
 
     env_info = _check_environment(cfg)
     proj_root = find_project_root(root, cfg.get('project_root'))
+    sync_parent = (not no_project_sync) and bool(cfg.get('sync_parent_project', True))
 
     root.mkdir(parents=True)
     for sub in ('plans/history', 'runs', 'tests', 'evidence'):
@@ -1056,6 +1086,7 @@ def init(root: Path, config_path: Path, authorization: str | None = None) -> dic
         'created_at': timestamp(),
         'authorization': (authorization or '').strip() or 'author-initiated',
         'project_root': str(proj_root) if proj_root else None,
+        'sync_parent_project': sync_parent,
         'initial_plan_sha256': sha256_file(root / 'plans' / 'initial-plan.md'),
         'environment': env_info,
         'audit': None,
@@ -1076,7 +1107,8 @@ def init(root: Path, config_path: Path, authorization: str | None = None) -> dic
         'reused_entries': [],
         'code_commit': _git_head(safe_path(cfg['code_dir'])),
     })
-    sync_project_index(root, proj_root, state, cfg, '初始化实验课题（v1），待执行划分防泄漏审计')
+    sync_project_index(root, proj_root, state, cfg, '初始化实验课题（v1），待执行划分防泄漏审计',
+                       sync_parent_project=sync_parent)
     return state
 
 
@@ -1084,7 +1116,7 @@ def init(root: Path, config_path: Path, authorization: str | None = None) -> dic
 # 2. audit
 # ---------------------------------------------------------------------------
 
-def audit(root: Path) -> dict:
+def audit(root: Path, *, no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     with locked(root):
         state = load_state(root)
@@ -1126,7 +1158,8 @@ def audit(root: Path) -> dict:
         state['status'] = 'exploring'
         save_state(root, state, 'split_audit_passed')
         proj_root = find_project_root(root, state.get('project_root'))
-        sync_project_index(root, proj_root, state, cfg, '划分防泄漏审计通过，已锁定 split_hash，进入探索实验')
+        sync_project_index(root, proj_root, state, cfg, '划分防泄漏审计通过，已锁定 split_hash，进入探索实验',
+                           sync_parent_project=_should_sync_parent(cfg, state, no_project_sync))
         return audit_rec
 
 
@@ -1135,7 +1168,7 @@ def audit(root: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
-              command_json: Path | None = None) -> dict:
+              command_json: Path | None = None, *, no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     require(phase in ('screening', 'formal'), 'phase 必须为 screening 或 formal')
     with locked(root):
@@ -1180,6 +1213,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
         env = _build_env(cfg, {
             'ME_RUN_ID': run_id,
             'ME_ENTRY': entry_id,
+            'ME_ENTRY_ID': entry_id,
             'ME_PHASE': phase,
             'ME_SEED': str(seed),
             'ME_OUTPUT_DIR': str(run_dir),
@@ -1310,7 +1344,8 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
         note = (f'完成 `{entry_id}` ({phase}, seed={seed}): {cfg["primary_metric"]["name"]}={primary_val:.4g}'
                 if status_val == 'completed'
                 else f'`{entry_id}` ({phase}, seed={seed}) 失败：{error_msg}')
-        sync_project_index(root, proj_root, state, cfg, note)
+        sync_project_index(root, proj_root, state, cfg, note,
+                           sync_parent_project=_should_sync_parent(cfg, state, no_project_sync))
     return record
 
 
@@ -1322,7 +1357,8 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
                  reference: str | None = None, hypothesis: str | None = None,
                  plan_file: Path | None = None,
                  reusable_entries: list[str] | None = None,
-                 invalidate_entries: list[str] | None = None) -> dict:
+                 invalidate_entries: list[str] | None = None,
+                 *, no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     require(isinstance(summary, str) and summary.strip(), '必须写明本次修订路线的诊断原因与变动摘要')
     with locked(root):
@@ -1371,9 +1407,11 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
         write_json(root / 'config.json', new_cfg)
 
         proj_root = find_project_root(root, state.get('project_root'))
+        sync_parent = _should_sync_parent(new_cfg, state, no_project_sync)
         plan_sync_res = None
         if plan_file is not None:
-            plan_sync_res = archive_and_update_plan(root, proj_root, plan_file, next_rev)
+            plan_sync_res = archive_and_update_plan(root, proj_root, plan_file, next_rev,
+                                                    sync_parent_project=sync_parent)
 
         route_rec = {
             'route_revision': next_rev,
@@ -1389,7 +1427,8 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
         _append_route(root, route_rec)
         save_state(root, state, f'route_revised_v{next_rev}')
         sync_project_index(root, proj_root, state, new_cfg,
-                           f'修订至路线 v{next_rev}：{summary.strip()}（复用：{", ".join(reused) or "无"}）')
+                           f'修订至路线 v{next_rev}：{summary.strip()}（复用：{", ".join(reused) or "无"}）',
+                           sync_parent_project=sync_parent)
         return {'state': state, 'route': route_rec}
 
 
@@ -1529,9 +1568,10 @@ def pretest_check(
         require(tp.is_file(), f'verdict-token-file 不存在: {tp}')
         tok_data = read_json(tp)
         require(isinstance(tok_data, dict), 'verdict-token-file 必须为 JSON 对象')
-        if tok_data.get('verdict') is not None:
-            require(tok_data['verdict'] == verdict,
-                    f'CLI --verdict ({verdict}) 与 verdict-token-file ({tok_data["verdict"]}) 冲突')
+        tok_decision = tok_data.get('decision') if tok_data.get('decision') is not None else tok_data.get('verdict')
+        if tok_decision is not None:
+            require(tok_decision == verdict,
+                    f'CLI --verdict ({verdict}) 与 verdict-token-file ({tok_decision}) 冲突')
 
     exp_snap = _merge_expected_field('snapshot_digest', expect_snapshot_digest, tok_data.get('snapshot_digest'))
     exp_rid = _merge_expected_field('route_id', expect_route_id, tok_data.get('route_id'))
@@ -1549,15 +1589,26 @@ def pretest_check(
                 'verdict-token-file 中的 val_run_ids 必须为非空字符串列表')
     exp_runs = _merge_expected_field('val_run_ids', expect_val_run_ids, tok_runs)
     merged_qa_msg_id = _merge_expected_field('qa_message_id', qa_message_id, tok_data.get('qa_message_id'))
+    qa_id_clean = merged_qa_msg_id.strip() if isinstance(merged_qa_msg_id, str) and merged_qa_msg_id.strip() else None
 
     if verdict == 'pass' and not legacy_unverified:
-        has_digest = bool(exp_snap and str(exp_snap).strip())
-        has_triple = bool(exp_rid and exp_split and (exp_runs is not None))
+        if verdict_token_file is not None and expect_snapshot_digest is None:
+            req_tok_fields = (
+                'snapshot_digest', 'route_id', 'route_revision', 'code_sha256',
+                'config_sha256', 'split_hash', 'val_run_ids', 'qa_message_id',
+            )
+            missing_tok = [k for k in req_tok_fields if tok_data.get(k) in (None, '')]
+            require(not missing_tok,
+                    f'verdict-token-file 缺少完整绑定字段: {", ".join(missing_tok)}')
+            tok_dec = tok_data.get('decision') if tok_data.get('decision') is not None else tok_data.get('verdict')
+            require(tok_dec == 'pass', 'verdict-token-file 必须包含 decision="pass"')
         require(
-            has_digest or has_triple,
-            'pretest-check --verdict pass 必须绑定预期快照身份：请提供 --expect-snapshot-digest，'
-            '或同时提供 --expect-route-id / --expect-split-hash / --expect-val-run-ids，'
-            '或提供 --verdict-token-file（仅旧兼容测试允许 --legacy-unverified）',
+            bool(exp_snap and str(exp_snap).strip()),
+            'pretest-check --verdict pass 必须绑定完整快照摘要 --expect-snapshot-digest（或完整 verdict-token-file），拒绝部分绑定',
+        )
+        require(
+            bool(qa_id_clean),
+            'pretest-check --verdict pass 必须提供非空 --qa-message-id（或 verdict-token-file 中的 qa_message_id）',
         )
 
     with locked(root):
@@ -1611,14 +1662,22 @@ def pretest_check(
                 f'pretest-check 预期身份与实时快照不一致（检测到检查与落盘间篡改/漂移），已拒绝登记：{"; ".join(mismatches)}'
             )
 
+        verified_full = bool(
+            verdict == 'pass'
+            and not legacy_unverified
+            and exp_snap
+            and qa_id_clean
+            and live_snap['snapshot_digest'] == exp_snap
+        )
         rec = {
             'reviewer': reviewer.strip(),
             'verdict': verdict,
             'status': 'passed' if verdict == 'pass' else 'blocked',
             'summary': summary.strip(),
             'checked_files': list(checked_files or []),
-            'qa_message_id': merged_qa_msg_id.strip() if isinstance(merged_qa_msg_id, str) and merged_qa_msg_id.strip() else None,
+            'qa_message_id': qa_id_clean,
             'verified_expected': verified_expected,
+            'verified_full_snapshot': verified_full,
             'legacy_unverified': bool(legacy_unverified),
             'route_revision': state['route_revision'],
             'route_id': live_snap['route_id'],
@@ -1643,7 +1702,7 @@ def pretest_check(
 # ---------------------------------------------------------------------------
 
 def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
-           *, rebind_legacy: bool = False) -> dict:
+           *, rebind_legacy: bool = False, no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     with locked(root):
         state = load_state(root)
@@ -1673,11 +1732,13 @@ def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
         check = state.get('pretest_check')
         require(check and check.get('verdict') == 'pass' and check.get('route_revision') == state['route_revision'],
                 '冻结前必须完成当前路线的独立测试前核查（pretest-check --verdict pass）')
-        if rebind_legacy:
-            require(
-                not check.get('legacy_unverified') and bool(check.get('verified_expected')),
-                '--rebind-legacy 要求先完成绑定预期快照的 pretest-check --verdict pass（禁止使用 --legacy-unverified）',
-            )
+        require(
+            check.get('legacy_unverified') is False
+            and check.get('verified_full_snapshot') is True
+            and isinstance(check.get('qa_message_id'), str)
+            and bool(check['qa_message_id'].strip()),
+            'freeze 要求当前路线的 pretest-check 必须为完整快照绑定且非 --legacy-unverified（需 verified_full_snapshot=True 与非空 qa_message_id）',
+        )
 
         valid = state.get('valid_entries', {})
         frozen_runs = {}
@@ -1704,6 +1765,7 @@ def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
             'freeze_id': freeze_id,
             'route_revision': state['route_revision'],
             'route_id': current_snapshot['route_id'],
+            'test_policy': cfg['test']['policy'],
             'entries': list(entry_ids),
             'run_ids_by_entry': frozen_runs,
             'statement': statement.strip(),
@@ -1724,6 +1786,7 @@ def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
         sync_project_index(
             root, proj_root, state, cfg,
             f'{"重绑历史冻结" if rebind_legacy else "已冻结"}最终路线 v{state["route_revision"]}（条目：{", ".join(entry_ids)}），待锁定测试',
+            sync_parent_project=_should_sync_parent(cfg, state, no_project_sync),
         )
         return frozen_info
 
@@ -1733,7 +1796,7 @@ def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
 # ---------------------------------------------------------------------------
 
 def _transition_test_record(root: Path, test_id: str, attempt_id: str, updates: dict, event: str,
-                            cfg: dict, note: str) -> dict:
+                            cfg: dict, note: str, *, no_project_sync: bool = False) -> dict:
     with locked(root):
         state = load_state(root)
         target = None
@@ -1748,26 +1811,13 @@ def _transition_test_record(root: Path, test_id: str, attempt_id: str, updates: 
             write_json(test_dir / 'summary.json', target)
         save_state(root, state, event)
         proj_root = find_project_root(root, state.get('project_root'))
-        sync_project_index(root, proj_root, state, cfg, note)
+        sync_project_index(root, proj_root, state, cfg, note,
+                           sync_parent_project=_should_sync_parent(cfg, state, no_project_sync))
         return copy.deepcopy(target)
 
 
-def _update_in_flight_child(root: Path, test_id: str, attempt_id: str, child_pid: int,
-                            child_token: str | None) -> None:
-    with locked(root):
-        state = load_state(root)
-        for rec in state.get('tests', []):
-            if rec.get('test_id') == test_id and rec.get('attempt_id') == attempt_id:
-                rec['child_pid'] = child_pid
-                rec['child_proc_create_token'] = child_token
-                test_dir = Path(rec['test_dir'])
-                if test_dir.is_dir():
-                    write_json(test_dir / 'summary.json', rec)
-                save_state(root, state, f'locked_test_child_spawned:{rec.get("entry")}:{test_id}:pid={child_pid}')
-                break
-
-
-def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后统一评估锁定测试集') -> dict:
+def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后统一评估锁定测试集',
+             *, no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     first_proc: OwnedProcess | None = None
     with locked(root):
@@ -1920,36 +1970,30 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
         write_json(test_dir / 'summary.json', reservation)
         save_state(root, state, f'locked_test_pre_spawn:{entry_id}:{test_id}')
 
+        def _seed_argv_env(rid: str, rdir: Path, rseed: int, out_dir: Path) -> tuple[list[str], dict[str, str]]:
+            argv = _expand_argv(cfg['test']['command'], {
+                '{python}': py, '{run_dir}': str(rdir), '{output}': str(out_dir),
+                '{entry}': entry_id, '{seed}': str(rseed),
+            })
+            env = _build_env(cfg, {
+                'ME_PHASE': 'test', 'ME_ENTRY': entry_id, 'ME_ENTRY_ID': entry_id,
+                'ME_SEED': str(rseed), 'ME_RUN_ID': rid, 'ME_RUN_DIR': str(rdir),
+                'ME_OUTPUT_DIR': str(out_dir), 'ME_STUDY_ROOT': str(root),
+                'ME_DEVICE': cfg['environment']['device'],
+                'ME_SPLIT_HASH': locked_split_hash, 'ME_TRAIN_VAL_SPLIT_SHA256': locked_tv_sha,
+            })
+            return argv, env
+
         # Phase 2: Transition durably to spawned=True, quota_consumed=True and launch first child
         # inside the SAME locked(root) critical section (zero check-to-spawn gap).
         first_rid, first_rdir, first_seed = run_plan[0]
         first_out_dir = test_dir / first_rid
         first_out_dir.mkdir(parents=True)
-        first_argv = _expand_argv(cfg['test']['command'], {
-            '{python}': py,
-            '{run_dir}': str(first_rdir),
-            '{output}': str(first_out_dir),
-            '{entry}': entry_id,
-            '{seed}': str(first_seed),
-        })
-        first_env = _build_env(cfg, {
-            'ME_PHASE': 'test',
-            'ME_ENTRY': entry_id,
-            'ME_SEED': str(first_seed),
-            'ME_RUN_ID': first_rid,
-            'ME_RUN_DIR': str(first_rdir),
-            'ME_OUTPUT_DIR': str(first_out_dir),
-            'ME_STUDY_ROOT': str(root),
-            'ME_DEVICE': cfg['environment']['device'],
-            'ME_SPLIT_HASH': locked_split_hash,
-            'ME_TRAIN_VAL_SPLIT_SHA256': locked_tv_sha,
-        })
+        first_argv, first_env = _seed_argv_env(first_rid, first_rdir, first_seed, first_out_dir)
 
         reservation.update({
-            'phase': 'spawned',
-            'spawned': True,
-            'quota_consumed': True,
-            'spawned_at': timestamp(),
+            'phase': 'spawned', 'spawned': True, 'quota_consumed': True,
+            'spawned_at': timestamp(), 'remote_runs': {},
         })
         write_json(test_dir / 'summary.json', reservation)
         save_state(root, state, f'locked_test_spawned:{entry_id}:{test_id}')
@@ -1988,30 +2032,41 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
                     proc = first_proc
                     first_proc = None
                 else:
-                    out_dir.mkdir(parents=True)
-                    argv = _expand_argv(cfg['test']['command'], {
-                        '{python}': py,
-                        '{run_dir}': str(rdir),
-                        '{output}': str(out_dir),
-                        '{entry}': entry_id,
-                        '{seed}': str(rseed),
-                    })
-                    env = _build_env(cfg, {
-                        'ME_PHASE': 'test',
-                        'ME_ENTRY': entry_id,
-                        'ME_SEED': str(rseed),
-                        'ME_RUN_ID': rid,
-                        'ME_RUN_DIR': str(rdir),
-                        'ME_OUTPUT_DIR': str(out_dir),
-                        'ME_STUDY_ROOT': str(root),
-                        'ME_DEVICE': cfg['environment']['device'],
-                        'ME_SPLIT_HASH': locked_split_hash,
-                        'ME_TRAIN_VAL_SPLIT_SHA256': locked_tv_sha,
-                    })
-                    proc = OwnedProcess(
-                        argv, code_dir_str, env, str(out_dir / 'test.log'),
-                        on_spawn=lambda cpid, ctok: _update_in_flight_child(root, test_id, attempt_id, cpid, ctok),
-                    )
+                    # [R3-BLOCKER 2] Re-verify live snapshot inside locked(root) before spawning EACH seed.
+                    with locked(root):
+                        cur_state = load_state(root)
+                        cur_cfg = read_json(root / 'config.json')
+                        try:
+                            cur_snap = _compute_execution_snapshot(
+                                root, cur_cfg, cur_state,
+                                frozen_entries=list(frozen['entries']),
+                                frozen_runs=frozen['run_ids_by_entry'],
+                                run_live_audit=True,
+                            )
+                            _assert_snapshot_parity(
+                                frozen.get('snapshot'), cur_snap,
+                                stage_from='freeze', stage_to=f'test(seed={rseed})',
+                                check_frozen_entries=True,
+                            )
+                        except GateError as exc:
+                            error_msg = f'drift_detected_before_seed (seed={rseed}, run={rid}): {exc}'
+                            break
+
+                        out_dir.mkdir(parents=True)
+                        argv, env = _seed_argv_env(rid, rdir, rseed, out_dir)
+
+                        def _on_seed_spawn(cpid: int, ctok: str | None) -> None:
+                            for r_item in cur_state.get('tests', []):
+                                if r_item.get('test_id') == test_id and r_item.get('attempt_id') == attempt_id:
+                                    r_item['child_pid'], r_item['child_proc_create_token'] = cpid, ctok
+                                    write_json(test_dir / 'summary.json', r_item)
+                                    save_state(root, cur_state, f'locked_test_child_spawned:{entry_id}:{test_id}:pid={cpid}')
+                                    break
+
+                        proc = OwnedProcess(
+                            argv, code_dir_str, env, str(out_dir / 'test.log'),
+                            on_spawn=_on_seed_spawn,
+                        )
                 assert proc is not None
                 try:
                     code = proc.wait(timeout=float(cfg['test'].get('timeout_seconds', 600)))
@@ -2083,9 +2138,11 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
 
     insp = _inspect_test_evidence(test_dir, expected_outputs + expected_cases)
     remote_run_id = None
+    remote_runs: dict[str, dict] = {}
     if insp['remote_execution_files']:
         try:
             handles = _read_remote_handles(insp['remote_execution_files'])
+            remote_runs = _remote_runs_by_seed(handles)
             for h in handles:
                 if h.get('remote_run_id'):
                     remote_run_id = h['remote_run_id']
@@ -2116,6 +2173,7 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
             'spawned': True,
             'quota_consumed': True,
             'remote_run_id': remote_run_id,
+            'remote_runs': remote_runs,
             'finished_at': finished_at,
             'time': finished_at,
             'exit_codes': exit_codes,
@@ -2127,10 +2185,61 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
         event=f'locked_test_{terminal_status}:{entry_id}:{test_id}',
         cfg=cfg,
         note=note,
+        no_project_sync=no_project_sync,
     )
     if interrupted_exc is not None:
         raise interrupted_exc
     return final_rec
+
+
+def _load_receipt_entries(receipt_arg: Path | list[Path] | None) -> list[tuple[Path, dict]]:
+    if receipt_arg is None:
+        return []
+    paths = receipt_arg if isinstance(receipt_arg, list) else [receipt_arg]
+    loaded: list[tuple[Path, dict]] = []
+    for p_in in paths:
+        rp = safe_path(p_in)
+        require(rp.is_file(), f'远端终止回执文件不存在: {rp}')
+        try:
+            doc = read_json(rp)
+        except Exception as exc:
+            raise GateError(f'无法解析远端终止回执 JSON ({rp}): {exc}') from exc
+        if isinstance(doc, list):
+            for item in doc:
+                require(isinstance(item, dict), f'远端终止回执列表元素必须为对象: {rp}')
+                loaded.append((rp, item))
+        elif isinstance(doc, dict) and isinstance(doc.get('receipts'), list):
+            for item in doc['receipts']:
+                require(isinstance(item, dict), f'远端终止回执 receipts 元素必须为对象: {rp}')
+                loaded.append((rp, item))
+        else:
+            require(isinstance(doc, dict), f'远端终止回执必须为 JSON 对象或对象列表: {rp}')
+            loaded.append((rp, doc))
+    return loaded
+
+
+def _classify_receipt_kind(handle: dict, rdoc: dict) -> str:
+    # Check provider-verified receipt: matches all handle fields present AND includes valid provider proof.
+    fields_match = True
+    for key in ('provider', 'remote_run_id', 'run_id', 'seed'):
+        hv = handle.get(key)
+        if hv is not None:
+            rv = rdoc.get(key)
+            if rv is None or str(rv) != str(hv):
+                fields_match = False
+                break
+    has_provider_proof = False
+    if fields_match:
+        prov_sha = rdoc.get('provider_receipt_sha256')
+        if isinstance(prov_sha, str) and len(prov_sha.strip()) == 64:
+            core_no_sha = {k: v for k, v in rdoc.items() if k != 'provider_receipt_sha256'}
+            if prov_sha.strip().lower() == digest_json(core_no_sha):
+                has_provider_proof = True
+        if isinstance(rdoc.get('signature'), str) and rdoc['signature'].strip():
+            has_provider_proof = True
+        if isinstance(rdoc.get('provider_event_id'), str) and rdoc['provider_event_id'].strip():
+            has_provider_proof = True
+    return 'provider_receipt_verified' if (fields_match and has_provider_proof) else 'operator_local_attestation'
 
 
 def reconcile_test(
@@ -2140,27 +2249,10 @@ def reconcile_test(
     reason: str = '',
     *,
     confirm_remote_terminated: bool = False,
-    remote_terminal_receipt: Path | None = None,
+    remote_terminal_receipt: Path | list[Path] | None = None,
+    no_project_sync: bool = False,
 ) -> dict:
-    """Explicit, fail-closed reconciliation for an orphaned in_flight locked-test record.
-
-    Semantics:
-      - Fail closed (raise GateError, leave record in_flight) if recorded controller/child PID is
-        alive (matching OS proc_create_token) OR liveness is indeterminate (missing/unverifiable
-        create token, host mismatch, OS probe failure).
-      - Recognize PID reuse (same alive PID on host with DIFFERENT live proc_create_token) as
-        confirmed dead so orphaned records do not wedge.
-      - Inspect remote_execution.json handles: persist remote_run_id; if remote state is
-        'running'/'unknown', block unless --confirm-remote-terminated and a valid matching
-        --remote-terminal-receipt JSON file are provided.
-      - Quota consumption (BLOCKER 1):
-        * Mark status='reconciled_aborted' (quota_consumed=False, allows_rerun=True) ONLY when
-          provable pre-spawn abort occurred: record.get('spawned') is False, zero remote_execution
-          handles / remote_run_id, test_dir exists, AND zero child files/subdirs/non-empty logs!
-        * In ALL other cases (spawned=True, spawned missing/indeterminate, remote run launched,
-          missing test_dir, or ANY child file/subdir/non-empty log), mark status='reconciled_consumed'
-          (quota_consumed=True, allows_rerun=False), permanently blocking retries!
-    """
+    """Explicit, fail-closed reconciliation for an orphaned in_flight locked-test record."""
     root = safe_path(root)
     with locked(root):
         state = load_state(root)
@@ -2195,38 +2287,62 @@ def reconcile_test(
         insp = _inspect_test_evidence(test_dir, expected)
         dir_exists = insp['test_dir_exists']
         remote_handles = _read_remote_handles(insp['remote_execution_files']) if insp['remote_execution_files'] else []
+        remote_runs = _remote_runs_by_seed(remote_handles)
 
         discovered_remote_ids = [h['remote_run_id'] for h in remote_handles if h.get('remote_run_id')]
         remote_run_id = rec.get('remote_run_id') or (discovered_remote_ids[0] if discovered_remote_ids else None)
         if remote_run_id and not rec.get('remote_run_id'):
             rec['remote_run_id'] = remote_run_id
 
-        # Check active/unknown remote handles before permitting reconciliation.
-        receipt_record = None
+        # Check ALL launched seeds' remote handles before permitting reconciliation.
+        receipt_records: dict[str, dict] = {}
+        overall_receipt_kind: str | None = None
         active_remote = [h for h in remote_handles if h['state'] not in _REMOTE_TERMINAL_STATES]
         if active_remote:
             require(
                 confirm_remote_terminated and remote_terminal_receipt is not None,
-                f'检测到远端执行句柄仍处于未终结状态 ({[(h["remote_run_id"], h["state"]) for h in active_remote]})，'
-                f'必须同时提供 --confirm-remote-terminated 与 --remote-terminal-receipt <json> 后方可和解',
+                f'检测到远端执行句柄仍处于未终结状态 ({[(h["seed_key"], h["remote_run_id"], h["state"]) for h in active_remote]})，'
+                f'必须同时提供 --confirm-remote-terminated 与覆盖全部未终结 seed 的 --remote-terminal-receipt <json>',
             )
-            rp = safe_path(remote_terminal_receipt)
-            require(rp.is_file(), f'远端终止回执文件不存在: {rp}')
-            try:
-                rdoc = read_json(rp)
-            except Exception as exc:
-                raise GateError(f'无法解析远端终止回执 JSON: {exc}') from exc
-            require(isinstance(rdoc, dict), '远端终止回执必须为 JSON 对象')
-            r_state = str(rdoc.get('state') or '').strip().lower()
-            require(r_state in _REMOTE_TERMINAL_STATES,
-                    f'远端终止回执 state ({r_state}) 不是终结状态（需属于 {sorted(_REMOTE_TERMINAL_STATES)}）')
+            loaded_receipts = _load_receipt_entries(remote_terminal_receipt)
+            require(bool(loaded_receipts), '远端终止回执为空')
+            kinds: list[str] = []
             for h in active_remote:
-                if h.get('remote_run_id'):
-                    require(
-                        rdoc.get('remote_run_id') == h['remote_run_id'],
-                        f'远端终止回执 remote_run_id ({rdoc.get("remote_run_id")}) 与记录 ({h["remote_run_id"]}) 不匹配',
-                    )
-            receipt_record = {'path': str(rp), 'sha256': sha256_file(rp), 'remote_run_id': rdoc.get('remote_run_id'), 'state': r_state}
+                matched_pair = None
+                for rp, rdoc in loaded_receipts:
+                    r_state = str(rdoc.get('state') or '').strip().lower()
+                    if r_state not in _REMOTE_TERMINAL_STATES:
+                        continue
+                    if h.get('remote_run_id') and rdoc.get('remote_run_id') != h['remote_run_id']:
+                        continue
+                    if h.get('seed') is not None and rdoc.get('seed') is not None and int(rdoc['seed']) != int(h['seed']):
+                        continue
+                    if h.get('run_id') and rdoc.get('run_id') and str(rdoc['run_id']) != str(h['run_id']):
+                        continue
+                    matched_pair = (rp, rdoc)
+                    break
+                require(
+                    matched_pair is not None,
+                    f'缺少与未终结远端 seed={h["seed_key"]} (remote_run_id={h["remote_run_id"]}) 匹配的终结回执',
+                )
+                rp, rdoc = matched_pair
+                rkind = _classify_receipt_kind(h, rdoc)
+                kinds.append(rkind)
+                receipt_records[h['seed_key']] = {
+                    'path': str(rp),
+                    'sha256': sha256_file(rp),
+                    'remote_run_id': rdoc.get('remote_run_id'),
+                    'seed': h.get('seed'),
+                    'state': str(rdoc.get('state')).strip().lower(),
+                    'receipt_kind': rkind,
+                }
+                if h['seed_key'] in remote_runs:
+                    remote_runs[h['seed_key']]['receipt_kind'] = rkind
+            overall_receipt_kind = (
+                'provider_receipt_verified'
+                if kinds and all(k == 'provider_receipt_verified' for k in kinds)
+                else 'operator_local_attestation'
+            )
 
         spawned_flag = rec.get('spawned')
         provable_pre_spawn_abort = (
@@ -2275,7 +2391,9 @@ def reconcile_test(
             'liveness_reason': live_info['reason'],
             'spawned': spawned_flag,
             'remote_run_id': remote_run_id,
-            'remote_terminal_receipt': receipt_record,
+            'remote_runs': remote_runs,
+            'remote_terminal_receipts': receipt_records,
+            'receipt_kind': overall_receipt_kind,
             'test_dir_exists': dir_exists,
             'landed_outputs': insp['landed_outputs'],
             'nonempty_logs': insp['nonempty_logs'],
@@ -2288,6 +2406,8 @@ def reconcile_test(
             'status': new_status,
             'quota_consumed': quota_consumed,
             'remote_run_id': remote_run_id,
+            'remote_runs': remote_runs,
+            'receipt_kind': overall_receipt_kind,
             'finished_at': reconciled_at,
             'time': reconciled_at,
             'landed_outputs': insp['landed_outputs'],
@@ -2307,6 +2427,7 @@ def reconcile_test(
             'freeze_id': rec.get('freeze_id'),
             'new_status': new_status,
             'quota_consumed': quota_consumed,
+            'receipt_kind': overall_receipt_kind,
             'reconciliation': reconcile_info,
         })
         save_state(root, state, f'locked_test_reconciled:{rec.get("entry")}:{rec["test_id"]}:{new_status}')
@@ -2314,6 +2435,7 @@ def reconcile_test(
         sync_project_index(
             root, proj_root, state, cfg,
             f'和解中断的锁定测试 `{rec.get("entry")}` ({rec["test_id"]}) -> `{new_status}`（quota_consumed={quota_consumed}, allows_rerun={allows_rerun}）',
+            sync_parent_project=_should_sync_parent(cfg, state, no_project_sync),
         )
         return {
             'ok': True,
@@ -2321,6 +2443,7 @@ def reconcile_test(
             'audit_path': str(audit_file),
             'quota_consumed': quota_consumed,
             'allows_rerun': allows_rerun,
+            'receipt_kind': overall_receipt_kind,
         }
 
 
@@ -2500,6 +2623,7 @@ def finalize_study(
     *,
     allow_incomplete_test_reason: str | None = None,
     approved_by: str | None = None,
+    no_project_sync: bool = False,
 ) -> dict:
     root = safe_path(root)
     with locked(root):
@@ -2519,8 +2643,20 @@ def finalize_study(
         in_flight = [t for t in state.get('tests', []) if _effective_test_status(t) == 'in_flight']
         require(not in_flight, f'存在未完成或待和解的 in_flight 锁定测试 ({[t.get("test_id") for t in in_flight]})，不能定稿收口')
 
+        # [R3-BLOCKER 3] Enforce frozen snapshot's immutable config_sha256 & test.policy (never allow live downgrade).
+        frozen_snap = frozen.get('snapshot') or {}
+        frozen_cfg_sha = frozen.get('config_sha256') or frozen_snap.get('config_sha256')
+        live_cfg_sha = digest_json(cfg)
+        frozen_policy = frozen.get('test_policy') or frozen_snap.get('test_policy') or 'locked'
+        live_policy = (cfg.get('test') or {}).get('policy')
+        require(
+            live_cfg_sha == frozen_cfg_sha and live_policy == frozen_policy,
+            f'config.json 在 freeze 后发生漂移/篡改（test.policy: frozen={frozen_policy}, live={live_policy}; '
+            f'config_sha256: frozen={str(frozen_cfg_sha)[:12]}, live={live_cfg_sha[:12]}），拒绝定稿；请通过 revise + pretest-check + freeze 重新确认',
+        )
+
         fin_exception = None
-        if cfg['test']['policy'] == 'locked':
+        if frozen_policy == 'locked':
             freeze_id = frozen['freeze_id']
             frozen_rev = int(frozen['route_revision'])
             incomplete = []
@@ -2551,9 +2687,11 @@ def finalize_study(
                 }
 
         proj_root = find_project_root(root, state.get('project_root'))
+        sync_parent = _should_sync_parent(cfg, state, no_project_sync)
         plan_res = None
         if plan_file is not None:
-            plan_res = archive_and_update_plan(root, proj_root, plan_file, state['route_revision'])
+            plan_res = archive_and_update_plan(root, proj_root, plan_file, state['route_revision'],
+                                               sync_parent_project=sync_parent)
         state['status'] = 'finalized'
         state['finalized_at'] = timestamp()
         state['finalization_exception'] = fin_exception
@@ -2562,6 +2700,7 @@ def finalize_study(
             root, proj_root, state, cfg,
             f'实验定稿收口（最终路线 v{state["route_revision"]}，条目：{", ".join(state["frozen"]["entries"])}）',
             mark_rework=mark_rework,
+            sync_parent_project=sync_parent,
         )
     rep = export_report(root)
     return {
@@ -2571,3 +2710,16 @@ def finalize_study(
         'project_sync': sync_res,
         'report': rep,
     }
+
+
+def sync_project(root: Path, note: str = '显式同步课题状态至项目总索引', mark_rework: bool = False) -> dict:
+    """Explicitly sync a study (including --no-project-sync multimodal studies) to parent project files."""
+    root = safe_path(root)
+    with locked(root):
+        state = load_state(root)
+        cfg = read_json(root / 'config.json')
+        proj_root = find_project_root(root, state.get('project_root'))
+        return sync_project_index(
+            root, proj_root, state, cfg, note.strip() or '显式同步课题状态至项目总索引',
+            mark_rework=mark_rework, sync_parent_project=True,
+        )

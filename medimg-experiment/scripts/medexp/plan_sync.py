@@ -42,7 +42,8 @@ def _next_archive_dir(base_archive: Path, prefix: str) -> Path:
 
 
 def archive_and_update_plan(study_root: Path, project_root: Path | None,
-                            new_plan_file: Path, route_revision: int) -> dict:
+                            new_plan_file: Path, route_revision: int,
+                            sync_parent_project: bool = True) -> dict:
     src = safe_path(new_plan_file)
     require(src.is_file(), f'新计划书文件不存在: {src}')
     content = src.read_text(encoding='utf-8-sig')
@@ -51,7 +52,7 @@ def archive_and_update_plan(study_root: Path, project_root: Path | None,
     today = datetime.now().astimezone().date().isoformat()
     archived_to = None
 
-    if project_root is not None:
+    if project_root is not None and sync_parent_project:
         target = safe_path(project_root) / '00_plan' / 'project-plan.md'
         if target.is_file():
             arch_dir = _next_archive_dir(safe_path(project_root) / '_archive', f'{today}_plan_v{route_revision - 1}')
@@ -114,41 +115,50 @@ def _mark_downstream_rework(project_md: str) -> str:
 
 
 def sync_project_index(study_root: Path, project_root: Path | None, state: dict,
-                       cfg: dict, summary_note: str, mark_rework: bool = False) -> dict:
+                       cfg: dict, summary_note: str, mark_rework: bool = False,
+                       sync_parent_project: bool = True) -> dict:
+    study = safe_path(study_root)
+    pm_name = cfg['primary_metric']['name']
+    valid = state.get('valid_entries', {})
+
+    def _build_lines(rel_study: str) -> list[str]:
+        rows = [
+            f'### {cfg["study_id"]}',
+            f'- **受管目录**：`{rel_study}`（报告：`{rel_study}/report.md`）',
+            f'- **当前状态**：`{state["status"]}` ｜ 路线版本：`v{state["route_revision"]}` ｜ 主指标：`{pm_name}`（{cfg["primary_metric"]["direction"]}）',
+            f'- **最新说明**：{summary_note}',
+            f'- **测试集状态**：查看次数 `{state.get("test_looks", 0)}`；冻结方案：`{", ".join((state.get("frozen") or {}).get("entries", [])) or "未冻结"}`',
+            '',
+            f'| 条目 | 角色 | 有效 Seed 数 | 验证集 {pm_name}（均值 ± SD） | 来源路线 |',
+            '|---|---|---:|---|---|',
+        ]
+        for entry in cfg['entries']:
+            eid = entry['id']
+            info = valid.get(eid)
+            if info:
+                mean_s = f'{info["mean"]:.4g}'
+                sd_s = f'{info["sd"]:.4g}' if info['n_seeds'] >= 2 else '—'
+                rows.append(f'| `{eid}` | {entry["role"]} | {info["n_seeds"]} | {mean_s} ± {sd_s} | v{info["route_revision"]} |')
+            else:
+                rows.append(f'| `{eid}` | {entry["role"]} | 0 | 待运行 | — |')
+        return rows
+
+    if not sync_parent_project:
+        local_readme = study / 'README.md'
+        base_text = local_readme.read_text(encoding='utf-8-sig') if local_readme.is_file() else f'# 实验索引：{cfg["study_id"]}\n'
+        atomic_text(local_readme, _replace_block(base_text, f'study-{cfg["study_id"]}', '\n'.join(_build_lines('.'))))
+        return {'synced': False, 'parent_synced': False, 'study_readme': str(local_readme), 'reason': 'sync_parent_project=false'}
+
     if project_root is None:
         return {'synced': False, 'reason': 'standalone study (no PROJECT.md)'}
 
     proj = safe_path(project_root)
-    study = safe_path(study_root)
     rel_study = study.relative_to(proj).as_posix() if study.is_relative_to(proj) else str(study)
-    pm_name = cfg['primary_metric']['name']
 
     # 1. Clean Markdown summary in 01_analysis/README.md
     index_path = proj / '01_analysis' / 'README.md'
     index_text = index_path.read_text(encoding='utf-8-sig') if index_path.is_file() else '# 实验代码与结果总索引\n'
-
-    lines = [
-        f'### {cfg["study_id"]}',
-        f'- **受管目录**：`{rel_study}`（报告：`{rel_study}/report.md`）',
-        f'- **当前状态**：`{state["status"]}` ｜ 路线版本：`v{state["route_revision"]}` ｜ 主指标：`{pm_name}`（{cfg["primary_metric"]["direction"]}）',
-        f'- **最新说明**：{summary_note}',
-        f'- **测试集状态**：查看次数 `{state.get("test_looks", 0)}`；冻结方案：`{", ".join((state.get("frozen") or {}).get("entries", [])) or "未冻结"}`',
-        '',
-        f'| 条目 | 角色 | 有效 Seed 数 | 验证集 {pm_name}（均值 ± SD） | 来源路线 |',
-        '|---|---|---:|---|---|',
-    ]
-    valid = state.get('valid_entries', {})
-    for entry in cfg['entries']:
-        eid = entry['id']
-        info = valid.get(eid)
-        if info:
-            mean_s = f'{info["mean"]:.4g}'
-            sd_s = f'{info["sd"]:.4g}' if info['n_seeds'] >= 2 else '—'
-            lines.append(f'| `{eid}` | {entry["role"]} | {info["n_seeds"]} | {mean_s} ± {sd_s} | v{info["route_revision"]} |')
-        else:
-            lines.append(f'| `{eid}` | {entry["role"]} | 0 | 待运行 | — |')
-
-    new_index = _replace_block(index_text, f'study-{cfg["study_id"]}', '\n'.join(lines))
+    new_index = _replace_block(index_text, f'study-{cfg["study_id"]}', '\n'.join(_build_lines(rel_study)))
     atomic_text(index_path, new_index)
 
     # 2. Gentle, non-blocking changelog line in PROJECT.md

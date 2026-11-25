@@ -1,6 +1,7 @@
 """Comprehensive regression tests for lightweight medimg-experiment (v3)."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -523,7 +524,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
     def _inject_in_flight_record(self, entry_id: str, pid: int, *, host: str | None = None,
                                  create_dir: bool = True, create_run_subdirs: bool = True,
                                  landed_file: str | None = None, spawned: bool | None = True,
-                                 proc_create_token: str | None = None,
+                                 proc_create_token: str | None = 'synthetic-old-create-token',
                                  phase: str = 'spawned') -> tuple[str, Path]:
         st = load_state(self.study_root)
         frozen = st['frozen']
@@ -992,6 +993,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         study.pretest_check(
             self.study_root, 'independent-reviewer', 'pass', 'checked nested artifacts',
             expect_snapshot_digest=snap['snapshot_digest'],
+            qa_message_id='qa-nested-001',
         )
         study.freeze(self.study_root, ['baseline', 'proposed_v1'], 'freeze with nested model')
 
@@ -1257,8 +1259,14 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         # Token file conflict with CLI flag MUST fail
         tok_path = self.tmp / 'verdict_token.json'
         write_json(tok_path, {
+            'decision': 'pass',
             'snapshot_digest': snap['snapshot_digest'],
             'route_id': snap['route_id'],
+            'route_revision': snap['route_revision'],
+            'code_sha256': snap['code_sha256'],
+            'config_sha256': snap['config_sha256'],
+            'split_hash': snap['split_hash'],
+            'val_run_ids': snap['val_run_ids'],
             'qa_message_id': 'msg-qa-999',
         })
         r_conflict = self._run_cli(
@@ -1557,7 +1565,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         run1_dir = self.study_root / 'runs' / run1['run_id']
         staged_val = read_json(run1_dir / 'staged_train_val_split.json')
         self.assertNotIn('test', staged_val['splits'], 'Exploration staging MUST strip test split')
-        self.assertEqual(read_json(run1_dir / 'remote_execution.json')['state'], 'completed')
+        self.assertEqual(read_json(run1_dir / 'remote_execution_0.json')['state'], 'completed')
 
         r_run2 = self._run_cli('run', '--root', str(self.study_root), '--entry', 'proposed_v1', '--seed', '0')
         self.assertEqual(r_run2.returncode, 0, r_run2.stdout + r_run2.stderr)
@@ -1568,6 +1576,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         study.pretest_check(
             self.study_root, 'qa-colab', 'pass', 'verified colab bridge',
             expect_snapshot_digest=snap['snapshot_digest'],
+            qa_message_id='qa-colab-001',
         )
         study.freeze(self.study_root, ['baseline', 'proposed_v1'], 'freeze colab entries')
 
@@ -1603,10 +1612,12 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         phi_out = self.tmp / 'phi_out'
         rc_phi = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
+            '--expect-train-val-sha256', expected_tv_sha,
             '--output-dir', str(phi_out), '--ingest-dir', str(phi_dir),
         ])
         self.assertNotEqual(rc_phi, 0, 'PHI column must be rejected with non-zero exit')
-        self.assertEqual(read_json(phi_out / 'remote_execution.json')['state'], 'failed')
+        self.assertEqual(read_json(phi_out / 'remote_execution_0.json')['state'], 'failed')
+        self.assertFalse((phi_out / 'result.json').exists())
 
         # SHA-256 mismatch rejected
         bad_sha_dir = self.tmp / 'bad_sha_ingest'
@@ -1619,6 +1630,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         })
         rc_sha = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
+            '--expect-train-val-sha256', expected_tv_sha,
             '--output-dir', str(self.tmp / 'sha_out'), '--ingest-dir', str(bad_sha_dir),
         ])
         self.assertNotEqual(rc_sha, 0)
@@ -1639,6 +1651,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         })
         rc_chunk = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
+            '--expect-train-val-sha256', expected_tv_sha,
             '--output-dir', str(self.tmp / 'chunk_out'), '--ingest-dir', str(big_chunk_dir),
         ])
         self.assertNotEqual(rc_chunk, 0)
@@ -1655,9 +1668,363 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         })
         rc_big = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
+            '--expect-train-val-sha256', expected_tv_sha,
             '--output-dir', str(self.tmp / 'big_out'), '--ingest-dir', str(big_file_dir),
         ])
         self.assertNotEqual(rc_big, 0)
+
+    # ------------------------------------------------------------------
+    # Round 3 Mandatory Targeted Unit Tests (Closing All 6 Scenarios)
+    # ------------------------------------------------------------------
+
+    def test_r3_partial_pretest_and_legacy_unverified_rejected_at_pretest_and_freeze(self):
+        """[R3-BLOCKER 1 & R3-MAJOR 4] Partial pretest-check (without snapshot_digest or qa_message_id)
+        rejected on pass; --legacy-unverified rejected by BOTH freeze and freeze --rebind-legacy."""
+        self._bootstrap_study(do_pretest=False, do_freeze=False)
+        snap = study.snapshot(self.study_root)
+
+        # 1. Partial triple without snapshot_digest -> rejected even if code untouched or modified!
+        r_partial = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-r3', '--verdict', 'pass', '--summary', 'partial only',
+            '--expect-route-id', snap['route_id'],
+            '--expect-split-hash', snap['split_hash'],
+            '--expect-val-run-ids', ','.join(snap['val_run_ids']),
+            '--qa-message-id', 'msg-r3-1',
+        )
+        self.assertEqual(r_partial.returncode, 1)
+
+        # 2. Full snapshot_digest but missing qa_message_id -> rejected!
+        r_no_qa = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-r3', '--verdict', 'pass', '--summary', 'missing qa id',
+            '--expect-snapshot-digest', snap['snapshot_digest'],
+        )
+        self.assertEqual(r_no_qa.returncode, 1)
+
+        # 3. --legacy-unverified stores record for diagnostics only, rejected by BOTH freeze & freeze --rebind-legacy!
+        r_leg = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-r3', '--verdict', 'pass', '--summary', 'legacy diag',
+            '--legacy-unverified',
+        )
+        self.assertEqual(r_leg.returncode, 0, r_leg.stdout + r_leg.stderr)
+        self.assertFalse(json.loads(r_leg.stdout)['verified_full_snapshot'])
+
+        r_frz_leg = self._run_cli(
+            'freeze', '--root', str(self.study_root),
+            '--entries', 'baseline', '--statement', 'should reject legacy-unverified',
+        )
+        self.assertEqual(r_frz_leg.returncode, 1)
+        self.assertIsNone(load_state(self.study_root)['frozen'])
+
+        # Simulate legacy frozen state (test_looks=0, tests=[]) -> freeze --rebind-legacy ALSO rejects legacy-unverified!
+        st = load_state(self.study_root)
+        st['frozen'] = {
+            'route_revision': 1, 'entries': ['baseline'],
+            'run_ids_by_entry': {'baseline': st['valid_entries']['baseline']['run_ids']},
+            'statement': 'legacy', 'time': '2026-01-01T00:00:00+00:00',
+        }
+        write_json(self.study_root / 'state.json', st)
+        r_rebind_leg = self._run_cli('freeze', '--root', str(self.study_root), '--rebind-legacy')
+        self.assertEqual(r_rebind_leg.returncode, 1)
+
+    def test_r3_multiseed_test_rechecks_snapshot_before_seed2_stops_on_input_mutation(self):
+        """[R3-BLOCKER 2] 2-seed test mutates declared input_paths at end of seed 1 ->
+        seed 2 blocked before spawn (launches==1, status=failed, quota_consumed=True, exit=1)."""
+        shared_input = self.tmp / 'shared_input.json'
+        shared_input.write_text('{"version": 1}\n', encoding='utf-8')
+
+        # Evaluator mutates shared_input on seed 0 as it finishes!
+        (self.code / 'evaluate_test.py').write_text(
+            'import argparse, json, os\n'
+            'from pathlib import Path\n'
+            'from synth_data import simulate_eval\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--run-dir", required=True)\n'
+            'p.add_argument("--output", required=True)\n'
+            'p.add_argument("--counter-file", required=True)\n'
+            'p.add_argument("--mutate-file", required=True)\n'
+            'args = p.parse_args()\n'
+            'with Path(args.counter_file).open("a", encoding="utf-8") as cf:\n'
+            '    cf.write(f"{os.getpid()}\\n")\n'
+            'ckpt = json.loads((Path(args.run_dir) / "model.json").read_text(encoding="utf-8"))\n'
+            'res = simulate_eval(ckpt["model"], "test", int(ckpt["seed"]))\n'
+            'out_dir = Path(args.output)\n'
+            'out_dir.mkdir(parents=True, exist_ok=True)\n'
+            'with (out_dir / "cases.jsonl").open("w", encoding="utf-8", newline="\\n") as fh:\n'
+            '    for row in res["cases"]:\n'
+            '        fh.write(json.dumps(row) + "\\n")\n'
+            'payload = {"metrics": {"bacc": res["bacc"], "macro_f1": res["macro_f1"]}}\n'
+            '(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")\n'
+            'if int(ckpt["seed"]) == 0:\n'
+            '    Path(args.mutate_file).write_text("{\\"version\\": 2}\\n", encoding="utf-8")\n',
+            encoding='utf-8',
+        )
+
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'lock-study'
+        cfg['seeds'] = [0, 1]
+        cfg['input_paths'] = [str(shared_input)]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit']['command'] = [
+            '{python}', 'audit_split.py', '--output', '{output}', '--split-file', str(self.split_file),
+        ]
+        cfg['test']['command'] = [
+            '{python}', 'evaluate_test.py',
+            '--run-dir', '{run_dir}', '--output', '{output}',
+            '--counter-file', str(self.counter_file),
+            '--mutate-file', str(shared_input),
+        ]
+        cfg_path = self.tmp / 'multi-seed-cfg.json'
+        write_json(cfg_path, cfg)
+
+        study.init(self.study_root, cfg_path, authorization='r3 multiseed')
+        study.audit(self.study_root)
+        study.run_entry(self.study_root, 'baseline', 0, phase='formal')
+        study.run_entry(self.study_root, 'baseline', 1, phase='formal')
+        snap = study.snapshot(self.study_root)
+        study.pretest_check(
+            self.study_root, 'qa-r3', 'pass', 'checked 2 seeds',
+            expect_snapshot_digest=snap['snapshot_digest'], qa_message_id='msg-ms-1',
+        )
+        study.freeze(self.study_root, ['baseline'], 'freeze 2-seed baseline')
+
+        r = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r.returncode, 1, f'Expected exit 1 on mid-seed drift: {r.stdout}')
+        rec = json.loads(r.stdout)
+        self.assertEqual(rec['status'], 'failed')
+        self.assertTrue(rec['quota_consumed'])
+        self.assertIn('drift_detected_before_seed', rec['error'])
+        self.assertEqual(self._exec_count(), 1, 'Seed 2 MUST NOT spawn after seed 1 mutated input_paths')
+
+    def test_r3_finalize_rejects_post_freeze_config_policy_downgrade(self):
+        """[R3-BLOCKER 3] Editing live config.json test.policy from locked to none after freeze
+        MUST cause finalize to exit 1 without finalizing."""
+        self._bootstrap_study(do_pretest=True, do_freeze=True)
+        cfg_path = self.study_root / 'config.json'
+        cfg = read_json(cfg_path)
+        cfg['test'] = {'policy': 'none', 'rationale': 'tampered downgrade'}
+        write_json(cfg_path, cfg)
+
+        r = self._run_cli('finalize', '--root', str(self.study_root))
+        self.assertEqual(r.returncode, 1, f'Expected exit 1 on policy downgrade: {r.stdout}')
+        self.assertIn('config.json', r.stdout)
+        st = load_state(self.study_root)
+        self.assertNotEqual(st['status'], 'finalized')
+        self.assertIsNone(st.get('finalized_at'))
+
+    def test_r3_colab_bridge_gzip_phi_stale_remote_id_and_auto_env_split_hash(self):
+        """[R3-BLOCKER 4] (a) predictions_val.csv.gz with patient_name rejected (exit 1, no result.json),
+        (b) stale remote_run_id in manifest/result rejected (exit 1, no result.json),
+        (c) auto-consumes ME_TRAIN_VAL_SPLIT_SHA256 without explicit CLI flag."""
+        bridge = SCRIPTS_DIR / 'colab_bridge.py'
+        splits_raw = read_json(self.split_file)
+        expected_tv_sha = colab_bridge.compute_train_val_split_sha256(splits_raw)
+
+        # (a) Gzipped CSV containing PHI column patient_name -> rejected, ZERO result.json
+        gz_dir = self.tmp / 'gz_phi_ingest'
+        gz_dir.mkdir()
+        gz_bytes = gzip.compress(b'case_id,patient_name,prob\nP061,Jane Doe,0.88\n')
+        (gz_dir / 'predictions_val.csv.gz').write_bytes(gz_bytes)
+        write_json(gz_dir / 'manifest.json', {
+            'remote_run_id': 'colab-gz-1',
+            'state': 'completed',
+            'metrics': {'bacc': 0.88},
+            'files': [{'name': 'predictions_val.csv.gz', 'sha256': hashlib.sha256(gz_bytes).hexdigest()}],
+        })
+        gz_out = self.tmp / 'gz_phi_out'
+        r_gz = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(bridge),
+             '--split', 'val', '--split-file', str(self.split_file),
+             '--output-dir', str(gz_out), '--ingest-dir', str(gz_dir),
+             '--remote-run-id', 'colab-gz-1'],
+            env={**os.environ, 'ME_TRAIN_VAL_SPLIT_SHA256': expected_tv_sha},
+            capture_output=True, text=True, encoding='utf-8',
+        )
+        self.assertEqual(r_gz.returncode, 1, r_gz.stdout + r_gz.stderr)
+        self.assertFalse((gz_out / 'result.json').exists())
+        self.assertFalse((gz_out / 'predictions_val.csv.gz').exists())
+
+        # (b) Stale remote_run_id in manifest.json -> rejected, ZERO result.json
+        stale_dir = self.tmp / 'stale_ingest'
+        stale_dir.mkdir()
+        clean_gz = gzip.compress(b'case_id,pred,prob\nP061,1,0.89\n')
+        (stale_dir / 'predictions_val.csv.gz').write_bytes(clean_gz)
+        write_json(stale_dir / 'manifest.json', {
+            'remote_run_id': 'colab-STALE-OLD-999',
+            'state': 'completed',
+            'metrics': {'bacc': 0.89},
+            'files': [{'name': 'predictions_val.csv.gz', 'sha256': hashlib.sha256(clean_gz).hexdigest()}],
+        })
+        stale_out = self.tmp / 'stale_out'
+        r_stale = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(bridge),
+             '--split', 'val', '--split-file', str(self.split_file),
+             '--output-dir', str(stale_out), '--ingest-dir', str(stale_dir),
+             '--remote-run-id', 'colab-CURRENT-123'],
+            env={**os.environ, 'ME_TRAIN_VAL_SPLIT_SHA256': expected_tv_sha},
+            capture_output=True, text=True, encoding='utf-8',
+        )
+        self.assertEqual(r_stale.returncode, 1, r_stale.stdout + r_stale.stderr)
+        self.assertFalse((stale_out / 'result.json').exists())
+
+        # (c) Auto-consumes ME_TRAIN_VAL_SPLIT_SHA256 via controller.py run without CLI digest flag!
+        ok_dir = self.tmp / 'ok_auto_env_ingest'
+        ok_dir.mkdir()
+        (ok_dir / 'predictions_val.csv.gz').write_bytes(clean_gz)
+        write_json(ok_dir / 'manifest.json', {
+            'remote_run_id': 'colab-auto-env-1',
+            'state': 'completed',
+            'metrics': {'bacc': 0.89, 'macro_f1': 0.87},
+            'files': [{'name': 'predictions_val.csv.gz', 'sha256': hashlib.sha256(clean_gz).hexdigest()}],
+        })
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'colab-auto-env'
+        cfg['seeds'] = [0]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit']['command'] = [
+            '{python}', 'audit_split.py', '--output', '{output}', '--split-file', str(self.split_file),
+        ]
+        cfg['entries'] = [{
+            'id': 'baseline', 'role': 'baseline', 'description': 'auto env split hash',
+            'command': [
+                '{python}', str(bridge), '--split', 'val',
+                '--split-file', str(self.split_file),
+                '--ingest-dir', str(ok_dir),
+                '--remote-run-id', 'colab-auto-env-1',
+            ],
+        }]
+        cfg_path = self.tmp / 'auto-env-cfg.json'
+        write_json(cfg_path, cfg)
+        study.init(self.study_root, cfg_path, authorization='r3 colab auto env')
+        study.audit(self.study_root)
+        r_run = self._run_cli('run', '--root', str(self.study_root), '--entry', 'baseline', '--seed', '0')
+        self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
+        run_rec = json.loads(r_run.stdout)
+        self.assertEqual(run_rec['status'], 'completed')
+        self.assertEqual(run_rec['remote_run_id'], 'colab-auto-env-1')
+
+    def test_r3_multimodal_no_project_sync_zero_parent_writes_and_explicit_sync_project(self):
+        """[R3-MAJOR 2] --no-project-sync runs full lifecycle with ZERO bytes touched/created on
+        parent PROJECT.md and 01_analysis/README.md; sync-project explicitly syncs when called."""
+        proj_md = self.project / 'PROJECT.md'
+        parent_readme = self.project / '01_analysis' / 'README.md'
+        orig_proj_bytes = proj_md.read_bytes()
+        self.assertFalse(parent_readme.exists())
+
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'modality-oct'
+        cfg['seeds'] = [0]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit']['command'] = [
+            '{python}', 'audit_split.py', '--output', '{output}', '--split-file', str(self.split_file),
+        ]
+        cfg['test']['command'] = [
+            '{python}', 'evaluate_test.py', '--run-dir', '{run_dir}', '--output', '{output}',
+            '--counter-file', str(self.counter_file),
+        ]
+        cfg_path = self.tmp / 'mm-cfg.json'
+        write_json(cfg_path, cfg)
+        mm_root = self.project / '01_analysis' / 'modality-oct'
+
+        self.assertEqual(self._run_cli('init', '--root', str(mm_root), '--config', str(cfg_path), '--no-project-sync').returncode, 0)
+        self.assertEqual(self._run_cli('audit', '--root', str(mm_root)).returncode, 0)
+        self.assertEqual(self._run_cli('run', '--root', str(mm_root), '--entry', 'baseline', '--seed', '0').returncode, 0)
+        snap = json.loads(self._run_cli('snapshot', '--root', str(mm_root)).stdout)
+        self.assertEqual(self._run_cli(
+            'pretest-check', '--root', str(mm_root), '--reviewer', 'qa-mm', '--verdict', 'pass',
+            '--summary', 'mm clean', '--expect-snapshot-digest', snap['snapshot_digest'],
+            '--qa-message-id', 'msg-mm-1',
+        ).returncode, 0)
+        self.assertEqual(self._run_cli(
+            'freeze', '--root', str(mm_root), '--entries', 'baseline', '--statement', 'freeze mm',
+        ).returncode, 0)
+        self.assertEqual(self._run_cli('test', '--root', str(mm_root), '--entry', 'baseline').returncode, 0)
+        self.assertEqual(self._run_cli('finalize', '--root', str(mm_root)).returncode, 0)
+
+        # Parent PROJECT.md and 01_analysis/README.md MUST have ZERO bytes touched/created!
+        self.assertEqual(proj_md.read_bytes(), orig_proj_bytes, 'Parent PROJECT.md must remain untouched')
+        self.assertFalse(parent_readme.exists(), 'Parent 01_analysis/README.md must not be created')
+        self.assertTrue((mm_root / 'README.md').is_file(), 'Local study README.md should record summary')
+
+        # Explicit sync-project syncs cleanly to parent project!
+        r_sync = self._run_cli('sync-project', '--root', str(mm_root), '--note', 'joint multimodal convergence')
+        self.assertEqual(r_sync.returncode, 0, r_sync.stdout + r_sync.stderr)
+        self.assertTrue(parent_readme.is_file())
+        self.assertIn('modality-oct', parent_readme.read_text(encoding='utf-8'))
+        self.assertIn('joint multimodal convergence', proj_md.read_text(encoding='utf-8'))
+
+    def test_r3_multiseed_per_seed_remote_handles_and_receipt_kind_provenance(self):
+        """[R3-MAJOR 3] Multi-seed remote handles (remote_execution_<seed>.json / remote_runs[seed])
+        block reconciliation until ALL running seeds have terminal receipts, and explicitly distinguish
+        provider_receipt_verified vs operator_local_attestation (quota_consumed=True in both)."""
+        self._bootstrap_study()
+        dead = _dead_pid()
+
+        # Case A: 2 running seeds -> single-seed receipt blocked; both seeds with provider proof -> provider_receipt_verified
+        tid1, tdir1 = self._inject_in_flight_record(
+            'baseline', dead, create_dir=True, create_run_subdirs=True, spawned=True, phase='spawned',
+        )
+        run_id_b = load_state(self.study_root)['frozen']['run_ids_by_entry']['baseline'][0]
+        write_json(tdir1 / run_id_b / 'remote_execution_0.json', {
+            'provider': 'colab', 'remote_run_id': 'rem-seed-0', 'run_id': run_id_b, 'seed': 0, 'state': 'running',
+        })
+        write_json(tdir1 / run_id_b / 'remote_execution_1.json', {
+            'provider': 'colab', 'remote_run_id': 'rem-seed-1', 'run_id': run_id_b, 'seed': 1, 'state': 'running',
+        })
+
+        rcpt0_core = {
+            'provider': 'colab', 'remote_run_id': 'rem-seed-0', 'run_id': run_id_b,
+            'seed': 0, 'state': 'terminated', 'provider_event_id': 'evt-colab-0',
+        }
+        rcpt0 = self.tmp / 'rcpt_seed0.json'
+        write_json(rcpt0, rcpt0_core)
+        # Only seed 0 receipt supplied while seed 1 is still running -> MUST block!
+        r_partial = self._run_cli(
+            'reconcile-test', '--root', str(self.study_root), '--test-id', tid1,
+            '--confirm-remote-terminated', '--remote-terminal-receipt', str(rcpt0),
+        )
+        self.assertEqual(r_partial.returncode, 1)
+
+        rcpt1_core = {
+            'provider': 'colab', 'remote_run_id': 'rem-seed-1', 'run_id': run_id_b,
+            'seed': 1, 'state': 'terminated', 'provider_event_id': 'evt-colab-1',
+        }
+        rcpt1 = self.tmp / 'rcpt_seed1.json'
+        write_json(rcpt1, rcpt1_core)
+        r_prov = self._run_cli(
+            'reconcile-test', '--root', str(self.study_root), '--test-id', tid1,
+            '--confirm-remote-terminated',
+            '--remote-terminal-receipt', str(rcpt0),
+            '--remote-terminal-receipt', str(rcpt1),
+        )
+        self.assertEqual(r_prov.returncode, 0, r_prov.stdout + r_prov.stderr)
+        prov_doc = json.loads(r_prov.stdout)
+        self.assertEqual(prov_doc['receipt_kind'], 'provider_receipt_verified')
+        self.assertTrue(prov_doc['quota_consumed'])
+        self.assertEqual(set(prov_doc['test_record']['remote_runs'].keys()), {'0', '1'})
+
+        # Case B: Operator-only receipt without provider proof -> operator_local_attestation (still quota_consumed=True)
+        tid2, tdir2 = self._inject_in_flight_record(
+            'proposed_v1', dead, create_dir=True, create_run_subdirs=True,
+            spawned=True, phase='spawned', proc_create_token='dead-old-token-r3',
+        )
+        run_id_p = load_state(self.study_root)['frozen']['run_ids_by_entry']['proposed_v1'][0]
+        write_json(tdir2 / run_id_p / 'remote_execution_0.json', {
+            'provider': 'colab', 'remote_run_id': 'rem-op-0', 'run_id': run_id_p, 'seed': 0, 'state': 'running',
+        })
+        op_rcpt = self.tmp / 'op_rcpt.json'
+        write_json(op_rcpt, {'remote_run_id': 'rem-op-0', 'state': 'terminated'})
+        r_op = self._run_cli(
+            'reconcile-test', '--root', str(self.study_root), '--test-id', tid2,
+            '--confirm-remote-terminated', '--remote-terminal-receipt', str(op_rcpt),
+        )
+        self.assertEqual(r_op.returncode, 0, r_op.stdout + r_op.stderr)
+        op_doc = json.loads(r_op.stdout)
+        self.assertEqual(op_doc['receipt_kind'], 'operator_local_attestation')
+        self.assertTrue(op_doc['quota_consumed'])
+        self.assertFalse(op_doc['allows_rerun'])
 
 
 if __name__ == '__main__':
