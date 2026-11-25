@@ -68,6 +68,12 @@ def main(argv: list[str] | None = None) -> int:
     p_test.add_argument('--entry', required=True)
     p_test.add_argument('--rationale', default='冻结最终路线后统一评估锁定测试集')
 
+    p_rec = sub.add_parser('reconcile-test', help='显式和解中断的 in_flight 锁定测试记录（fail-closed）')
+    p_rec.add_argument('--root', required=True)
+    p_rec.add_argument('--entry', default=None)
+    p_rec.add_argument('--test-id', default=None)
+    p_rec.add_argument('--reason', default='')
+
     p_fin = sub.add_parser('finalize', help='定稿收口：保留唯一干净最终路线计划书并生成终版报告')
     p_fin.add_argument('--root', required=True)
     p_fin.add_argument('--plan-file', default=None)
@@ -107,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
             res = study.freeze(root, _csv_list(args.entries), args.statement)
         elif args.action == 'test':
             res = study.run_test(root, args.entry, args.rationale)
+        elif args.action == 'reconcile-test':
+            res = study.reconcile_test(root, entry_id=args.entry, test_id=args.test_id, reason=args.reason)
         elif args.action == 'finalize':
             res = study.finalize_study(root, Path(args.plan_file) if args.plan_file else None,
                                        mark_rework=not args.no_rework)

@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -135,37 +136,67 @@ def number(value, label: str, positive: bool = False) -> float:
     return float(value)
 
 
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    key = str(resolved).replace('\\', '/').lower() if os.name == 'nt' else str(resolved)
+    with _THREAD_LOCKS_GUARD:
+        lk = _THREAD_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _THREAD_LOCKS[key] = lk
+        return lk
+
+
 @contextmanager
-def locked(root: Path):
+def locked(root: Path, timeout: float = 30.0):
     path = safe_path(root) / '.control.lock'
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a+b') as fh:
-        if path.stat().st_size == 0:
-            fh.write(b'0')
-            fh.flush()
-        if os.name == 'nt':
-            import msvcrt
-            deadline = time.monotonic() + 10.0
-            while True:
+    tlock = _thread_lock_for(path)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    acquired = tlock.acquire(timeout=max(0.0, float(timeout)))
+    require(acquired, '控制状态锁超时（线程级）；请勿并发修改同一课题状态')
+    try:
+        with path.open('a+b') as fh:
+            if os.name == 'nt':
+                import msvcrt
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        require(time.monotonic() < deadline, '控制状态锁超时；请勿并发修改同一课题状态')
+                        time.sleep(0.02)
                 try:
+                    if os.fstat(fh.fileno()).st_size == 0:
+                        fh.write(b'0')
+                        fh.flush()
+                    yield
+                finally:
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    require(time.monotonic() < deadline, '控制状态锁超时；请勿并发修改同一课题状态')
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        require(time.monotonic() < deadline, '控制状态锁超时；请勿并发修改同一课题状态')
+                        time.sleep(0.02)
+                try:
+                    if os.fstat(fh.fileno()).st_size == 0:
+                        fh.write(b'0')
+                        fh.flush()
+                    yield
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        tlock.release()
 
 
 def load_state(root: Path) -> dict:

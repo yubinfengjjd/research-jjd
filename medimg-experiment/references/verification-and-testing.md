@@ -37,6 +37,12 @@
    & $PY -X utf8 $CTRL test --root $STUDY --entry baseline
    & $PY -X utf8 $CTRL test --root $STUDY --entry proposed_v2
    ```
+   - 控制器在 `pretest-check`、`freeze`、`test` 三阶段均会实时计算并比对执行身份快照（`code_dir` 内容树与 Git 状态、`config.json` 规范 SHA-256、磁盘实时重算的 `split_hash`、活动路线版本及冻结条目/运行产物摘要）；任意字段漂移都会立即阻断，且在 `test` 阶段零次拉起测试命令；
+   - `test` 在状态互斥锁内先持久化 `in_flight` 占位记录再拉起子进程，严防同一冻结条目的并发/重复测试；若进程异常中断遗留 `in_flight` 记录，后续 `test` 会保持阻断，需通过 `reconcile-test` 显式和解：
+     ```powershell
+     & $PY -X utf8 $CTRL reconcile-test --root $STUDY --entry proposed_v2 --reason "确认中断进程已终止"
+     ```
+     和解严格遵循 fail-closed 原则：进程仍存活或存活状态不可确认时拒绝和解；若已产生任意测试输出/预测/指标文件（或测试目录缺失），记录转入 `reconciled_consumed` 并永久禁止静默重跑；仅当确认进程已终止且零测试输出落盘时，才归档为 `reconciled_aborted` 以允许显式重跑；
    - 控制器依次对每个冻结条目的各 seed 运行目录调用 `test.command`；
    - 若测试脚本生成 `cases.jsonl`，自动校验其 `case_id` 集合与 `audit` 登记的 `test` 分组完全一致；
    - 每次调用累加 `test_looks`，测试成绩仅写入 `tests/` 与 `report.md`，绝不回流用于继续搜索。若测试表现低于预期，如实报告并记录原因。
