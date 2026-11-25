@@ -13,7 +13,6 @@ plan synchronization with zero directory pollution.
 from __future__ import annotations
 
 import copy
-import ctypes
 from datetime import datetime, timezone
 import json
 import os
@@ -32,7 +31,7 @@ from .common import (
 )
 from .config import validate_command, validate_config, validate_entries
 from .plan_sync import archive_and_update_plan, find_project_root, sync_project_index
-from .process import OwnedProcess
+from .process import OwnedProcess, check_process_liveness, get_process_create_token
 from . import stats
 
 _IGNORED_CODE_DIRS = frozenset({
@@ -40,18 +39,8 @@ _IGNORED_CODE_DIRS = frozenset({
     '.ruff_cache', '.ipynb_checkpoints',
 })
 _IGNORED_CODE_SUFFIXES = frozenset({'.pyc', '.pyo'})
-
-if os.name == 'nt':
-    from ctypes import wintypes as _wintypes
-    _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    _k32.OpenProcess.argtypes = [_wintypes.DWORD, _wintypes.BOOL, _wintypes.DWORD]
-    _k32.OpenProcess.restype = _wintypes.HANDLE
-    _k32.GetExitCodeProcess.argtypes = [_wintypes.HANDLE, ctypes.POINTER(_wintypes.DWORD)]
-    _k32.GetExitCodeProcess.restype = _wintypes.BOOL
-    _k32.WaitForSingleObject.argtypes = [_wintypes.HANDLE, _wintypes.DWORD]
-    _k32.WaitForSingleObject.restype = _wintypes.DWORD
-    _k32.CloseHandle.argtypes = [_wintypes.HANDLE]
-    _k32.CloseHandle.restype = _wintypes.BOOL
+_SCRIPT_SUFFIXES = frozenset({'.py', '.sh', '.ps1', '.bat', '.cmd', '.r', '.js', '.ts'})
+_REMOTE_TERMINAL_STATES = frozenset({'completed', 'failed', 'cancelled', 'terminated', 'timed_out', 'aborted'})
 
 
 def _git_run(code_dir: Path, args: list[str], binary: bool = False) -> subprocess.CompletedProcess | None:
@@ -77,71 +66,63 @@ def _git_head(code_dir: Path) -> str | None:
     return r.stdout.strip() if r and r.returncode == 0 and r.stdout.strip() else None
 
 
-def _check_pid_liveness(pid, host: str | None = None) -> str:
-    """Return 'alive', 'dead', or 'unknown' (fail-closed when unverifiable)."""
-    if host and isinstance(host, str) and host.strip() and host.strip() != socket.gethostname():
-        return 'unknown'
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return 'unknown'
-    if pid == os.getpid():
-        return 'alive'
+def _norm_realpath(p: Path) -> str:
+    res = p.resolve()
+    return str(res).replace('\\', '/').lower() if os.name == 'nt' else str(res)
 
-    if os.name == 'nt':
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        SYNCHRONIZE = 0x00100000
-        STILL_ACTIVE = 259
-        ERROR_ACCESS_DENIED = 5
-        ERROR_INVALID_PARAMETER = 87
-        WAIT_OBJECT_0 = 0
-        WAIT_TIMEOUT = 0x00000102
 
-        has_sync = True
-        handle = _k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
-        if not handle:
-            err = ctypes.get_last_error()
-            if err == ERROR_INVALID_PARAMETER:
-                return 'dead'
-            if err == ERROR_ACCESS_DENIED:
-                has_sync = False
-                handle = _k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-                if not handle:
-                    err2 = ctypes.get_last_error()
-                    if err2 == ERROR_ACCESS_DENIED:
-                        return 'alive'
-                    if err2 == ERROR_INVALID_PARAMETER:
-                        return 'dead'
-                    return 'unknown'
-            else:
-                return 'unknown'
+def _is_link(p: Path) -> bool:
+    if p.is_symlink():
+        return True
+    is_junc = getattr(p, 'is_junction', None)
+    if callable(is_junc):
         try:
-            exit_code = _wintypes.DWORD(0)
-            if not _k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return 'unknown'
-            if exit_code.value != STILL_ACTIVE:
-                return 'dead'
-            if has_sync:
-                wait_res = _k32.WaitForSingleObject(handle, 0)
-                if wait_res == WAIT_OBJECT_0:
-                    return 'dead'
-                if wait_res == WAIT_TIMEOUT:
-                    return 'alive'
-                return 'unknown'
-            return 'alive'
-        finally:
-            _k32.CloseHandle(handle)
-
-    try:
-        os.kill(pid, 0)
-        return 'alive'
-    except ProcessLookupError:
-        return 'dead'
-    except PermissionError:
-        return 'alive'
-    except OSError:
-        return 'unknown'
+            return bool(is_junc())
+        except OSError:
+            return False
+    return False
 
 
-def _parse_and_validate_split_audit(data: dict, cfg: dict) -> tuple[dict, str, dict]:
+def _require_not_finalized(state: dict, action: str) -> None:
+    require(
+        state.get('status') != 'finalized' and not state.get('finalized_at'),
+        f'当前课题已定稿（status=finalized），禁止执行 {action}',
+    )
+
+
+def _is_legacy_frozen(frozen: dict | None) -> bool:
+    if not isinstance(frozen, dict):
+        return False
+    snap = frozen.get('snapshot')
+    return (
+        not frozen.get('freeze_id')
+        or not isinstance(snap, dict)
+        or not snap.get('snapshot_digest')
+    )
+
+
+def _check_record_liveness(rec: dict) -> dict:
+    """Verify liveness of an in_flight record (controller PID + optional child PID) with anti-PID-reuse."""
+    host = rec.get('host')
+    ctrl_res = check_process_liveness(rec.get('pid'), host, rec.get('proc_create_token'))
+    if ctrl_res['state'] == 'alive':
+        return {'state': 'alive', 'reason': ctrl_res['reason'], 'which': 'controller', 'controller': ctrl_res, 'child': None}
+    if ctrl_res['state'] != 'dead':
+        return {'state': 'unknown', 'reason': ctrl_res['reason'], 'which': 'controller', 'controller': ctrl_res, 'child': None}
+
+    child_pid = rec.get('child_pid')
+    if child_pid is not None and child_pid != rec.get('pid'):
+        child_res = check_process_liveness(child_pid, host, rec.get('child_proc_create_token'))
+        if child_res['state'] == 'alive':
+            return {'state': 'alive', 'reason': child_res['reason'], 'which': 'child', 'controller': ctrl_res, 'child': child_res}
+        if child_res['state'] != 'dead':
+            return {'state': 'unknown', 'reason': child_res['reason'], 'which': 'child', 'controller': ctrl_res, 'child': child_res}
+        return {'state': 'dead', 'reason': child_res['reason'], 'which': 'both', 'controller': ctrl_res, 'child': child_res}
+
+    return {'state': 'dead', 'reason': ctrl_res['reason'], 'which': 'controller', 'controller': ctrl_res, 'child': None}
+
+
+def _parse_and_validate_split_audit(data: dict, cfg: dict) -> tuple[dict, str, str, dict]:
     require(isinstance(data, dict), '划分审计输出必须为 JSON 对象')
     require(data.get('group_unit') == cfg['data']['group_unit'],
             f'审计 group_unit ({data.get("group_unit")}) 与配置 ({cfg["data"]["group_unit"]}) 不一致')
@@ -167,7 +148,9 @@ def _parse_and_validate_split_audit(data: dict, cfg: dict) -> tuple[dict, str, d
             'n_groups': len(ids),
             'class_counts': info.get('class_counts'),
         }
-    return summary, digest_json(canonical_ids), canonical_ids
+    full_hash = digest_json(canonical_ids)
+    train_val_hash = digest_json({'train': canonical_ids['train'], 'val': canonical_ids['val']})
+    return summary, full_hash, train_val_hash, canonical_ids
 
 
 def _is_ignored_relpath(rel_posix: str) -> bool:
@@ -179,39 +162,273 @@ def _is_ignored_relpath(rel_posix: str) -> bool:
     return False
 
 
-def _compute_code_identity(code_dir: Path, study_root: Path | None = None) -> dict:
+def _hash_tree_entries(base_dir: Path, *, ignored_dirs: frozenset[str] = _IGNORED_CODE_DIRS,
+                       ignored_suffixes: frozenset[str] = _IGNORED_CODE_SUFFIXES,
+                       exclude_resolved: set[str] | None = None,
+                       label: str = 'tree') -> list:
+    """Recursively hash every file and symlink (with resolved target bytes & cycle detection)."""
+    base_res = safe_path(base_dir)
+    require(base_res.is_dir(), f'{label} 目录不存在: {base_res}')
+    excludes = exclude_resolved or set()
+    entries: list = []
+
+    def _walk(cur_dir: Path, rel_prefix: str, ancestors: set[str]) -> None:
+        try:
+            children = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            raise GateError(f'{label} 无法读取目录 {cur_dir}: {exc}') from exc
+
+        for child in children:
+            name = child.name
+            is_lnk = _is_link(child)
+            rel = f'{rel_prefix}/{name}' if rel_prefix else name
+
+            if is_lnk:
+                try:
+                    raw_target = os.readlink(child)
+                except OSError as exc:
+                    raise GateError(f'{label} 无法读取符号链接 {rel}: {exc}') from exc
+                require(child.exists(), f'{label} 存在损坏/悬空符号链接（fail-closed）: {rel} -> {raw_target}')
+                target_res = safe_path(child)
+                target_key = _norm_realpath(target_res)
+                if target_res.is_dir():
+                    require(target_key not in ancestors,
+                            f'{label} 检测到符号链接循环（fail-closed）: {rel} -> {raw_target}')
+                    if target_key in excludes:
+                        continue
+                    entries.append([rel, 'dir_symlink', raw_target])
+                    _walk(target_res, rel, ancestors | {target_key})
+                elif target_res.is_file():
+                    entries.append([rel, 'file_symlink', raw_target, sha256_file(target_res)])
+                else:
+                    raise GateError(f'{label} 包含不可校验的符号链接目标（fail-closed）: {rel} -> {raw_target}')
+                continue
+
+            if child.is_dir():
+                if name in ignored_dirs:
+                    continue
+                child_res = safe_path(child)
+                child_key = _norm_realpath(child_res)
+                if child_key in excludes:
+                    continue
+                if child_key in ancestors:
+                    raise GateError(f'{label} 检测到目录循环（fail-closed）: {rel}')
+                _walk(child_res, rel, ancestors | {child_key})
+            elif child.is_file():
+                if Path(name).suffix.lower() in ignored_suffixes:
+                    continue
+                entries.append([rel, 'file', sha256_file(child)])
+
+    _walk(base_res, '', {_norm_realpath(base_res)})
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _check_relative_not_escaping(raw_ref: str, base_dir: Path, allowed_roots: list[Path], label: str) -> Path:
+    """Resolve a path reference and reject relative '..' escapes outside allowed_roots."""
+    p_raw = Path(raw_ref)
+    if p_raw.is_absolute():
+        cand = p_raw
+    else:
+        # Lexical normalization without following symlinks first to catch '..' escapes cleanly.
+        cand = Path(os.path.normpath(str(base_dir / p_raw)))
+        allowed_norms = [Path(os.path.normpath(str(r.resolve()))) for r in allowed_roots]
+        inside_any = False
+        for ar in allowed_norms:
+            try:
+                if cand == ar or cand.is_relative_to(ar):
+                    inside_any = True
+                    break
+            except ValueError:
+                continue
+        require(inside_any, f'{label} 存在越界相对路径逃逸（fail-closed）: {raw_ref}')
+    return cand
+
+
+def _hash_single_path_item(cand: Path, label: str, *, exclude_resolved: set[str] | None = None) -> dict:
+    is_lnk = _is_link(cand)
+    raw_target = None
+    if is_lnk:
+        raw_target = os.readlink(cand)
+        require(cand.exists(), f'{label} 存在损坏/悬空符号链接（fail-closed）: {cand} -> {raw_target}')
+    require(cand.exists(), f'{label} 路径不存在（fail-closed）: {cand}')
+    resolved = safe_path(cand)
+    if resolved.is_dir():
+        tree = _hash_tree_entries(resolved, exclude_resolved=exclude_resolved, label=label)
+        return {
+            'kind': 'dir_symlink' if is_lnk else 'dir',
+            'path': str(resolved),
+            'link_target': raw_target,
+            'tree_sha256': digest_json(tree),
+            'file_count': len(tree),
+        }
+    if resolved.is_file():
+        return {
+            'kind': 'file_symlink' if is_lnk else 'file',
+            'path': str(resolved),
+            'link_target': raw_target,
+            'sha256': sha256_file(resolved),
+        }
+    raise GateError(f'{label} 路径既非文件也非目录（fail-closed）: {cand}')
+
+
+def _collect_command_script_targets(cfg: dict, code_dir: Path, proj_root: Path | None,
+                                    study_root: Path | None) -> list[tuple[str, Path]]:
+    """Inspect configured audit/run/test command tokens for script files outside code_dir or '..' escapes."""
+    allowed_roots = [code_dir]
+    if proj_root is not None:
+        allowed_roots.append(proj_root)
+
+    commands: list[tuple[str, list[str]]] = [
+        ('split_audit.command', list((cfg.get('split_audit') or {}).get('command') or [])),
+    ]
+    if (cfg.get('test') or {}).get('command'):
+        commands.append(('test.command', list(cfg['test']['command'])))
+    for entry in cfg.get('entries', []):
+        eid = entry.get('id', '?')
+        commands.append((f'entry[{eid}].command', list(entry.get('command') or [])))
+        if entry.get('screening_command'):
+            commands.append((f'entry[{eid}].screening_command', list(entry['screening_command'])))
+
+    py_str = str(safe_path(cfg['environment']['python']))
+    found: dict[str, tuple[str, Path]] = {}
+    code_res = code_dir.resolve()
+    proj_res = proj_root.resolve() if proj_root is not None else None
+    study_res = study_root.resolve() if study_root is not None else None
+
+    for label, cmd in commands:
+        prev_was_flag = False
+        found_script_pos = False
+        for idx, tok in enumerate(cmd):
+            if not isinstance(tok, str) or not tok:
+                prev_was_flag = False
+                continue
+            if tok.startswith('-'):
+                prev_was_flag = (tok not in ('-B', '-u', '-I', '-E', '-s', '-S'))
+                continue
+            if '{' in tok or tok == py_str:
+                prev_was_flag = False
+                continue
+            p_tok = Path(tok)
+            looks_like_script = p_tok.suffix.lower() in _SCRIPT_SUFFIXES
+            is_positional_script = (not prev_was_flag) and (not found_script_pos) and (
+                idx == 0 or (idx >= 1 and cmd[0] in ('{python}', py_str))
+            )
+            prev_was_flag = False
+            if not looks_like_script and not is_positional_script:
+                continue
+            if is_positional_script:
+                found_script_pos = True
+
+            if not p_tok.is_absolute() and ('..' in p_tok.parts):
+                cand = _check_relative_not_escaping(tok, code_dir, allowed_roots, label)
+            elif p_tok.is_absolute():
+                cand = p_tok
+            else:
+                cand = Path(os.path.normpath(str(code_dir / p_tok)))
+
+            if _is_link(cand) and not cand.exists():
+                raise GateError(f'{label} 引用了损坏/悬空符号链接（fail-closed）: {tok}')
+            if not cand.exists():
+                continue
+            res = safe_path(cand)
+            if res == code_res or res.is_relative_to(code_res):
+                continue
+            if study_res is not None and (res == study_res or res.is_relative_to(study_res)):
+                continue
+            # If script lives in a subdirectory inside project_root (e.g. project/scripts/foo.py),
+            # hash its parent module directory; otherwise hash the script file itself.
+            if res.is_file() and proj_res is not None and res.is_relative_to(proj_res) and res.parent != proj_res:
+                target_path = res.parent
+            else:
+                target_path = cand if _is_link(cand) else res
+            key = _norm_realpath(target_path)
+            if key not in found:
+                found[key] = (f'{label}:{tok}', target_path)
+    return [found[k] for k in sorted(found)]
+
+
+def _compute_code_identity(code_dir: Path, cfg: dict | None = None, state: dict | None = None,
+                           study_root: Path | None = None) -> dict:
     code_dir = safe_path(code_dir)
     require(code_dir.is_dir(), f'code_dir 目录不存在: {code_dir}')
     study_resolved = safe_path(study_root) if study_root is not None else None
+    exclude_resolved: set[str] = set()
+    if study_resolved is not None:
+        exclude_resolved.add(_norm_realpath(study_resolved))
 
-    entries = []
-    for dirpath, dirnames, filenames in os.walk(code_dir, topdown=True, followlinks=False):
-        cur = Path(dirpath)
-        kept_dirs = []
-        for d in sorted(dirnames):
-            if d in _IGNORED_CODE_DIRS:
-                continue
-            cand = cur / d
-            if study_resolved is not None:
-                try:
-                    if cand.resolve() == study_resolved or cand.resolve().is_relative_to(study_resolved):
-                        continue
-                except OSError:
-                    pass
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            if Path(fname).suffix.lower() in _IGNORED_CODE_SUFFIXES:
-                continue
-            full = cur / fname
-            rel = full.relative_to(code_dir).as_posix()
-            if full.is_symlink():
-                entries.append([rel, 'symlink', os.readlink(full)])
-            else:
-                entries.append([rel, 'file', sha256_file(full)])
-    entries.sort(key=lambda item: item[0])
+    entries = _hash_tree_entries(code_dir, exclude_resolved=exclude_resolved, label='code_dir')
     tree_sha256 = digest_json(entries)
+
+    # Hash project-level code/scripts/src trees, configured script module trees, and declared input/artifact paths.
+    extra_items: list[dict] = []
+    seen_extra: set[str] = {_norm_realpath(code_dir)}
+    proj_root: Path | None = None
+    if state and state.get('project_root'):
+        pr = safe_path(state['project_root'])
+        if pr.is_dir():
+            proj_root = pr
+    elif cfg and cfg.get('project_root'):
+        pr = safe_path(cfg['project_root'])
+        if pr.is_dir():
+            proj_root = pr
+
+    if proj_root is not None:
+        for sub_name in ('code', 'scripts', 'src'):
+            sub_dir = proj_root / sub_name
+            if not sub_dir.exists() and not _is_link(sub_dir):
+                continue
+            if _is_link(sub_dir) and not sub_dir.exists():
+                raise GateError(f'项目目录 {sub_name} 为损坏符号链接（fail-closed）: {sub_dir}')
+            sub_res = safe_path(sub_dir)
+            sub_key = _norm_realpath(sub_res)
+            if sub_res.is_dir() and sub_key not in seen_extra and sub_key not in exclude_resolved:
+                # Skip if already nested inside code_dir.
+                if sub_res.is_relative_to(code_dir):
+                    continue
+                seen_extra.add(sub_key)
+                extra_items.append({
+                    'label': f'project/{sub_name}',
+                    **_hash_single_path_item(sub_dir, f'project/{sub_name}', exclude_resolved=exclude_resolved),
+                })
+
+    if cfg is not None:
+        for lbl, tpath in _collect_command_script_targets(cfg, code_dir, proj_root, study_resolved):
+            tkey = _norm_realpath(safe_path(tpath))
+            if tkey not in seen_extra:
+                seen_extra.add(tkey)
+                extra_items.append({
+                    'label': lbl,
+                    **_hash_single_path_item(tpath, lbl, exclude_resolved=exclude_resolved),
+                })
+
+        allowed_decl_roots = [code_dir]
+        if proj_root is not None:
+            allowed_decl_roots.append(proj_root)
+        if study_resolved is not None:
+            allowed_decl_roots.append(study_resolved)
+        for dp in (cfg.get('data') or {}).get('paths', []):
+            try:
+                allowed_decl_roots.append(safe_path(dp))
+            except (OSError, GateError):
+                pass
+
+        declared_specs: list[tuple[str, str]] = []
+        for field in ('input_paths', 'artifact_paths'):
+            for raw in cfg.get(field) or []:
+                declared_specs.append((f'config.{field}', str(raw)))
+        for entry in cfg.get('entries', []):
+            eid = entry.get('id', '?')
+            for field in ('input_paths', 'artifact_paths'):
+                for raw in entry.get(field) or []:
+                    declared_specs.append((f'entry[{eid}].{field}', str(raw)))
+        for lbl, raw in declared_specs:
+            cand = _check_relative_not_escaping(raw, code_dir, allowed_decl_roots, lbl)
+            item = _hash_single_path_item(cand, lbl, exclude_resolved=exclude_resolved)
+            extra_items.append({'label': lbl, 'raw': raw, **item})
+
+    extra_items.sort(key=lambda d: (d.get('label', ''), d.get('path', '')))
+    extra_trees_sha256 = digest_json(extra_items)
 
     top_res = _git_run(code_dir, ['rev-parse', '--show-toplevel'])
     is_git = bool(top_res and top_res.returncode == 0 and top_res.stdout.strip())
@@ -270,6 +487,7 @@ def _compute_code_identity(code_dir: Path, study_root: Path | None = None) -> di
         'git_status_sha256': git_status_sha256,
         'git_diff_sha256': git_diff_sha256,
         'tree_sha256': tree_sha256,
+        'extra_trees_sha256': extra_trees_sha256,
     })
     return {
         'code_dir': str(code_dir),
@@ -280,6 +498,7 @@ def _compute_code_identity(code_dir: Path, study_root: Path | None = None) -> di
         'git_status_sha256': git_status_sha256,
         'git_diff_sha256': git_diff_sha256,
         'tree_sha256': tree_sha256,
+        'extra_trees_sha256': extra_trees_sha256,
         'file_count': len(entries),
         'digest': digest,
     }
@@ -303,14 +522,18 @@ def _resolve_split_reference_path(cfg: dict, state: dict) -> Path | None:
                 candidates.append(dpath / ref)
     for cand in candidates:
         try:
+            if _is_link(cand) and not cand.exists():
+                raise GateError(f'split_reference 为损坏符号链接（fail-closed）: {cand}')
             if cand.is_file():
-                return safe_path(cand)
-        except (OSError, GateError):
+                return cand
+        except GateError:
+            raise
+        except OSError:
             continue
     return None
 
 
-def _compute_split_identity(root: Path, cfg: dict, state: dict) -> dict:
+def _compute_split_identity(root: Path, cfg: dict, state: dict, *, run_live_audit: bool = True) -> dict:
     audit_rec = state.get('audit')
     require(isinstance(audit_rec, dict) and audit_rec.get('passed') and audit_rec.get('path'),
             '划分审计尚未通过，无法计算 split_hash 身份快照')
@@ -320,7 +543,7 @@ def _compute_split_identity(root: Path, cfg: dict, state: dict) -> dict:
     audit_path = safe_path(audit_rec['path'])
     require(audit_path.is_file(), f'split_hash 校验失败：划分审计证据文件缺失 ({audit_path})')
     audit_data = read_json(audit_path)
-    _, audit_file_split_hash, _ = _parse_and_validate_split_audit(audit_data, cfg)
+    _, audit_file_split_hash, train_val_split_sha256, _ = _parse_and_validate_split_audit(audit_data, cfg)
     audit_file_sha256 = sha256_file(audit_path)
     require(
         audit_file_split_hash == recorded_hash,
@@ -328,37 +551,58 @@ def _compute_split_identity(root: Path, cfg: dict, state: dict) -> dict:
         f'与已锁定值 ({recorded_hash[:12]}) 不一致',
     )
 
-    split_ref_path = _resolve_split_reference_path(cfg, state)
-    split_ref_sha256 = sha256_file(split_ref_path) if split_ref_path is not None else None
+    split_ref_cand = _resolve_split_reference_path(cfg, state)
+    split_ref_path = safe_path(split_ref_cand) if split_ref_cand is not None else None
+    split_ref_sha256 = None
+    if split_ref_cand is not None and split_ref_path is not None:
+        ref_item = _hash_single_path_item(split_ref_cand, 'data.split_reference')
+        split_ref_sha256 = digest_json(ref_item)
+        # If split_reference itself is a split JSON file, validate its live split_hash in-memory (zero writes).
+        if split_ref_path.suffix.lower() == '.json':
+            try:
+                ref_doc = read_json(split_ref_path)
+            except Exception:
+                ref_doc = None
+            if isinstance(ref_doc, dict) and isinstance(ref_doc.get('splits'), dict) and 'group_unit' in ref_doc:
+                _, ref_live_hash, _, _ = _parse_and_validate_split_audit(ref_doc, cfg)
+                require(
+                    ref_live_hash == recorded_hash,
+                    f'split_hash 漂移/篡改：split_reference 文件 {split_ref_path} 的 split_hash ({ref_live_hash[:12]}) '
+                    f'与审计锁定值 ({recorded_hash[:12]}) 不一致',
+                )
 
-    # Re-run split_audit.command freshly into a temporary directory to detect live split drift on disk.
-    py = str(safe_path(cfg['environment']['python']))
-    with tempfile.TemporaryDirectory(prefix='medexp-split-verify-') as tmp_dir:
-        tmp_out = Path(tmp_dir) / 'split-audit-live.json'
-        tmp_log = Path(tmp_dir) / 'split-audit-live.log'
-        argv = _expand_argv(cfg['split_audit']['command'], {'{python}': py, '{output}': str(tmp_out)})
-        env = _build_env(cfg, {'ME_PHASE': 'audit_verify', 'ME_STUDY_ROOT': str(root)})
-        proc = OwnedProcess(argv, str(safe_path(cfg['code_dir'])), env, str(tmp_log))
-        try:
-            code = proc.wait(timeout=float(cfg['split_audit'].get('timeout_seconds', 120)))
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            raise GateError('实时校验 split_hash 时划分审计脚本超时')
-        finally:
-            proc.close()
-        require(code == 0, f'实时校验 split_hash 失败：划分审计脚本退出码 {code}')
-        require(tmp_out.is_file(), '实时校验 split_hash 失败：划分审计脚本未生成输出 JSON')
-        live_data = read_json(tmp_out)
-        _, live_split_hash, _ = _parse_and_validate_split_audit(live_data, cfg)
-
-    require(
-        live_split_hash == recorded_hash,
-        f'split_hash 漂移/篡改：磁盘实时划分 split_hash ({live_split_hash[:12]}) '
-        f'与审计锁定值 ({recorded_hash[:12]}) 不一致',
-    )
+    if run_live_audit:
+        # Re-run split_audit.command freshly into a temporary directory to detect live split drift on disk.
+        py = str(safe_path(cfg['environment']['python']))
+        with tempfile.TemporaryDirectory(prefix='medexp-split-verify-') as tmp_dir:
+            tmp_out = Path(tmp_dir) / 'split-audit-live.json'
+            tmp_log = Path(tmp_dir) / 'split-audit-live.log'
+            argv = _expand_argv(cfg['split_audit']['command'], {'{python}': py, '{output}': str(tmp_out)})
+            env = _build_env(cfg, {'ME_PHASE': 'audit_verify', 'ME_STUDY_ROOT': str(root)})
+            proc = OwnedProcess(argv, str(safe_path(cfg['code_dir'])), env, str(tmp_log))
+            try:
+                code = proc.wait(timeout=float(cfg['split_audit'].get('timeout_seconds', 120)))
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                raise GateError('实时校验 split_hash 时划分审计脚本超时')
+            finally:
+                proc.close()
+            require(code == 0, f'实时校验 split_hash 失败：划分审计脚本退出码 {code}')
+            require(tmp_out.is_file(), '实时校验 split_hash 失败：划分审计脚本未生成输出 JSON')
+            live_data = read_json(tmp_out)
+            _, live_split_hash, live_tv_sha, _ = _parse_and_validate_split_audit(live_data, cfg)
+            require(
+                live_split_hash == recorded_hash,
+                f'split_hash 漂移/篡改：磁盘实时划分 split_hash ({live_split_hash[:12]}) '
+                f'与审计锁定值 ({recorded_hash[:12]}) 不一致',
+            )
+            train_val_split_sha256 = live_tv_sha
+    else:
+        live_split_hash = audit_file_split_hash
 
     payload = {
         'split_hash': live_split_hash,
+        'train_val_split_sha256': train_val_split_sha256,
         'audit_file_sha256': audit_file_sha256,
         'audit_file_split_hash': audit_file_split_hash,
         'live_split_hash': live_split_hash,
@@ -373,62 +617,91 @@ def _compute_split_identity(root: Path, cfg: dict, state: dict) -> dict:
     }
 
 
+def _hash_single_run_dir(root: Path, rid: str) -> dict:
+    rdir = root / 'runs' / rid
+    require(rdir.is_dir(), f'运行目录缺失（fail-closed）: {rdir}')
+    rec_path = rdir / 'record.json'
+    require(rec_path.is_file(), f'运行记录 record.json 缺失（fail-closed）: {rec_path}')
+    rrec = read_json(rec_path)
+
+    # Recursively hash EVERY file and symlink at EVERY nesting depth under runs/<rid>/**.
+    tree_entries = _hash_tree_entries(
+        rdir,
+        ignored_dirs=_IGNORED_CODE_DIRS,
+        ignored_suffixes=_IGNORED_CODE_SUFFIXES,
+        exclude_resolved=set(),
+        label=f'runs/{rid}',
+    )
+
+    # Also validate declared artifacts in record.json against relative '..' escapes & broken symlinks.
+    artifacts_digests = []
+    for art in rrec.get('artifacts') or []:
+        art_str = str(art)
+        cand = _check_relative_not_escaping(art_str, rdir, [rdir], f'runs/{rid}.artifacts')
+        art_item = _hash_single_path_item(cand, f'runs/{rid}.artifact:{art_str}')
+        artifacts_digests.append([art_str, art_item])
+
+    return {
+        'run_id': rid,
+        'record_sha256': digest_json(rrec),
+        'tree_sha256': digest_json(tree_entries),
+        'file_count': len(tree_entries),
+        'artifacts': artifacts_digests,
+    }
+
+
+def _collect_active_route_run_ids(root: Path, route_revision: int) -> list[str]:
+    run_ids: set[str] = set()
+    runs_dir = root / 'runs'
+    if runs_dir.is_dir():
+        for rec_path in sorted(runs_dir.glob('*/record.json')):
+            try:
+                rec = read_json(rec_path)
+            except Exception as exc:
+                raise GateError(f'无法解析运行记录 {rec_path}: {exc}') from exc
+            if rec.get('route_revision') == route_revision and rec.get('run_id'):
+                run_ids.add(str(rec['run_id']))
+    return sorted(run_ids)
+
+
 def _compute_runs_spec_digest(root: Path, cfg: dict, entry_ids: list[str],
-                              run_ids_by_entry: dict[str, list[str]]) -> str:
+                              run_ids_by_entry: dict[str, list[str]],
+                              extra_route_run_ids: list[str] | None = None) -> str:
     entry_map = {e['id']: e for e in cfg.get('entries', [])}
     items = []
+    hashed_cache: dict[str, dict] = {}
+
+    def _get_run_hash(rid: str) -> dict:
+        if rid not in hashed_cache:
+            hashed_cache[rid] = _hash_single_run_dir(root, rid)
+        return hashed_cache[rid]
+
     for eid in entry_ids:
         rids = list(run_ids_by_entry.get(eid) or [])
-        run_entries = []
-        for rid in rids:
-            rdir = root / 'runs' / rid
-            rec_path = rdir / 'record.json'
-            res_path = rdir / 'result.json'
-            rec_digest = None
-            artifacts_digests = []
-            if rec_path.is_file():
-                rrec = read_json(rec_path)
-                rec_digest = digest_json(rrec)
-                for art in rrec.get('artifacts') or []:
-                    ap = Path(art)
-                    full_ap = safe_path(ap) if ap.is_absolute() else (rdir / ap)
-                    artifacts_digests.append([
-                        str(art),
-                        sha256_file(full_ap) if full_ap.is_file() else 'missing',
-                    ])
-            else:
-                rec_digest = 'missing'
-            res_digest = sha256_file(res_path) if res_path.is_file() else 'missing'
-            # Also hash top-level payload/checkpoint files in run_dir (excluding train.log, record.json, result.json).
-            extra_files = []
-            if rdir.is_dir():
-                for child in sorted(rdir.iterdir(), key=lambda p: p.name):
-                    if child.is_file() and child.name not in ('record.json', 'result.json', 'train.log'):
-                        extra_files.append([child.name, sha256_file(child)])
-            run_entries.append({
-                'run_id': rid,
-                'record_sha256': rec_digest,
-                'result_sha256': res_digest,
-                'artifacts': artifacts_digests,
-                'files': extra_files,
-            })
         items.append({
             'entry_id': eid,
             'entry_config': entry_map.get(eid),
-            'runs': run_entries,
+            'runs': [_get_run_hash(rid) for rid in rids],
         })
-    return digest_json(items)
+
+    extra_runs = []
+    for rid in sorted(set(extra_route_run_ids or [])):
+        if rid not in hashed_cache:
+            extra_runs.append(_get_run_hash(rid))
+
+    return digest_json({'entries': items, 'route_runs': extra_runs})
 
 
 def _compute_execution_snapshot(root: Path, cfg: dict, state: dict,
                                 frozen_entries: list[str] | None = None,
-                                frozen_runs: dict[str, list[str]] | None = None) -> dict:
+                                frozen_runs: dict[str, list[str]] | None = None,
+                                *, run_live_audit: bool = True) -> dict:
     validate_config(cfg)
     config_sha256 = digest_json(cfg)
     route_revision = int(state['route_revision'])
     route_id = f'v{route_revision}'
-    code_identity = _compute_code_identity(safe_path(cfg['code_dir']), study_root=root)
-    split_identity = _compute_split_identity(root, cfg, state)
+    code_identity = _compute_code_identity(safe_path(cfg['code_dir']), cfg=cfg, state=state, study_root=root)
+    split_identity = _compute_split_identity(root, cfg, state, run_live_audit=run_live_audit)
     entries_spec_sha256 = digest_json({
         'reference': cfg['reference'],
         'entries': cfg['entries'],
@@ -441,7 +714,11 @@ def _compute_execution_snapshot(root: Path, cfg: dict, state: dict,
     valid = state.get('valid_entries', {})
     valid_ids = sorted(valid.keys())
     valid_runs = {eid: list((valid[eid] or {}).get('run_ids') or []) for eid in valid_ids}
-    valid_entries_sha256 = _compute_runs_spec_digest(root, cfg, valid_ids, valid_runs)
+    val_run_ids = sorted({rid for rids in valid_runs.values() for rid in rids})
+    route_run_ids = _collect_active_route_run_ids(root, route_revision)
+    valid_entries_sha256 = _compute_runs_spec_digest(
+        root, cfg, valid_ids, valid_runs, extra_route_run_ids=route_run_ids,
+    )
 
     frozen_entries_spec_sha256 = None
     if frozen_entries is not None and frozen_runs is not None:
@@ -456,8 +733,10 @@ def _compute_execution_snapshot(root: Path, cfg: dict, state: dict,
         'code_identity_digest': code_identity['digest'],
         'config_sha256': config_sha256,
         'split_hash': split_identity['split_hash'],
+        'train_val_split_sha256': split_identity['train_val_split_sha256'],
         'split_identity_digest': split_identity['digest'],
         'entries_spec_sha256': entries_spec_sha256,
+        'val_run_ids': val_run_ids,
         'valid_entries_sha256': valid_entries_sha256,
         'frozen_entries_spec_sha256': frozen_entries_spec_sha256,
     }
@@ -466,10 +745,13 @@ def _compute_execution_snapshot(root: Path, cfg: dict, state: dict,
         'route_id': route_id,
         'route_revision': route_revision,
         'code_identity': code_identity,
+        'code_sha256': code_identity['digest'],
         'config_sha256': config_sha256,
         'split_hash': split_identity['split_hash'],
+        'train_val_split_sha256': split_identity['train_val_split_sha256'],
         'split_identity': split_identity,
         'entries_spec_sha256': entries_spec_sha256,
+        'val_run_ids': val_run_ids,
         'valid_entries_sha256': valid_entries_sha256,
         'frozen_entries_spec_sha256': frozen_entries_spec_sha256,
         'snapshot_digest': digest_json(core),
@@ -489,7 +771,8 @@ def _assert_snapshot_parity(expected: dict, current: dict, stage_from: str, stag
     cur_code = current['code_identity']
     if cur_code['digest'] != exp_code.get('digest'):
         sub = []
-        for field in ('is_git_repo', 'git_head', 'git_dirty', 'git_status_sha256', 'git_diff_sha256', 'tree_sha256'):
+        for field in ('is_git_repo', 'git_head', 'git_dirty', 'git_status_sha256',
+                      'git_diff_sha256', 'tree_sha256', 'extra_trees_sha256'):
             if cur_code.get(field) != exp_code.get(field):
                 sub.append(field)
         drifts.append(f'code_identity ({", ".join(sub) or "digest"})')
@@ -548,34 +831,82 @@ def _effective_test_status(rec: dict) -> str:
     return 'completed' if not rec.get('error') else 'failed'
 
 
-def _inspect_test_outputs(test_dir: Path | None, expected_paths: list[str] | None = None) -> dict:
-    """Detect whether any test outputs/predictions/metrics landed on disk."""
-    landed: set[str] = set()
+def _inspect_test_evidence(test_dir: Path | None, expected_paths: list[str] | None = None) -> dict:
+    """Detect all post-spawn evidence in test_dir (outputs, subdirs, non-empty logs, remote handles)."""
     dir_exists = bool(test_dir is not None and test_dir.is_dir())
+    landed_outputs: set[str] = set()
+    child_subdirs: set[str] = set()
+    nonempty_logs: set[str] = set()
+    any_child_files: set[str] = set()
+    remote_exec_files: set[str] = set()
+
     if dir_exists and test_dir is not None:
-        summary_path = (test_dir / 'summary.json').resolve()
-        for dirpath, _, filenames in os.walk(test_dir):
+        td_res = test_dir.resolve()
+        summary_path = (td_res / 'summary.json').resolve()
+        for dirpath, dirnames, filenames in os.walk(td_res):
             cur = Path(dirpath)
+            for d in dirnames:
+                child_subdirs.add(str((cur / d).resolve()))
             for fname in filenames:
                 fpath = (cur / fname).resolve()
                 if fpath == summary_path:
                     continue
-                if fname == 'test.log' and fpath.parent.parent == test_dir.resolve():
-                    continue
-                landed.add(str(fpath))
+                any_child_files.add(str(fpath))
+                if fname == 'remote_execution.json':
+                    remote_exec_files.add(str(fpath))
+                    landed_outputs.add(str(fpath))
+                elif fname == 'test.log':
+                    try:
+                        if fpath.stat().st_size > 0:
+                            nonempty_logs.add(str(fpath))
+                    except OSError:
+                        nonempty_logs.add(str(fpath))
+                else:
+                    landed_outputs.add(str(fpath))
+
     for p_str in expected_paths or []:
         if not p_str:
             continue
         try:
             p = Path(p_str)
             if p.is_file():
-                landed.add(str(p.resolve()))
+                rp = str(p.resolve())
+                landed_outputs.add(rp)
+                any_child_files.add(rp)
         except OSError:
             continue
+
+    has_post_spawn_evidence = bool(
+        landed_outputs or child_subdirs or nonempty_logs or any_child_files or remote_exec_files
+    )
     return {
         'test_dir_exists': dir_exists,
-        'landed_outputs': sorted(landed),
+        'landed_outputs': sorted(landed_outputs),
+        'child_subdirs': sorted(child_subdirs),
+        'nonempty_logs': sorted(nonempty_logs),
+        'any_child_files': sorted(any_child_files),
+        'remote_execution_files': sorted(remote_exec_files),
+        'has_post_spawn_evidence': has_post_spawn_evidence,
     }
+
+
+def _read_remote_handles(remote_exec_files: list[str]) -> list[dict]:
+    handles = []
+    for path_str in remote_exec_files:
+        p = Path(path_str)
+        try:
+            doc = read_json(p)
+        except Exception as exc:
+            raise GateError(f'无法解析远端执行句柄 {p}（fail-closed）: {exc}') from exc
+        require(isinstance(doc, dict), f'远端执行句柄必须为 JSON 对象: {p}')
+        handles.append({
+            'path': str(p),
+            'provider': doc.get('provider'),
+            'remote_run_id': doc.get('remote_run_id'),
+            'state': str(doc.get('state') or 'unknown').strip().lower(),
+            'raw': doc,
+        })
+    return handles
 
 
 def _check_environment(cfg: dict) -> dict:
@@ -758,6 +1089,7 @@ def audit(root: Path) -> dict:
     with locked(root):
         state = load_state(root)
         cfg = read_json(root / 'config.json')
+        _require_not_finalized(state, 'audit')
         require(state.get('frozen') is None, '方案已冻结，禁止重新审计划分')
         require(state.get('audit') is None, '划分审计已通过并锁定；更改划分须新建课题以避免混用证据')
 
@@ -779,7 +1111,7 @@ def audit(root: Path) -> dict:
         require(code == 0, f'划分审计脚本退出码 {code}，详见日志: {log_path}')
         require(out_path.is_file(), f'划分审计脚本未生成输出 JSON: {out_path}')
         data = read_json(out_path)
-        summary, split_hash, _ = _parse_and_validate_split_audit(data, cfg)
+        summary, split_hash, train_val_split_sha256, _ = _parse_and_validate_split_audit(data, cfg)
 
         audit_rec = {
             'passed': True,
@@ -787,6 +1119,7 @@ def audit(root: Path) -> dict:
             'path': str(out_path),
             'group_unit': data['group_unit'],
             'split_hash': split_hash,
+            'train_val_split_sha256': train_val_split_sha256,
             'summary': summary,
         }
         state['audit'] = audit_rec
@@ -808,8 +1141,9 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
     with locked(root):
         state = load_state(root)
         cfg = read_json(root / 'config.json')
+        _require_not_finalized(state, 'run')
         require(state.get('audit') and state['audit'].get('passed'), '请先运行 audit 通过划分防泄漏检查，再开始训练')
-        require(state.get('frozen') is None and state.get('status') != 'finalized',
+        require(state.get('frozen') is None,
                 '当前方案已冻结或定稿，禁止继续探索训练')
         entry = next((e for e in cfg['entries'] if e['id'] == entry_id), None)
         require(entry is not None, f'条目 {entry_id} 不在当前路线配置中')
@@ -852,6 +1186,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
             'ME_STUDY_ROOT': str(root),
             'ME_DEVICE': cfg['environment']['device'],
             'ME_SPLIT_HASH': state['audit']['split_hash'],
+            'ME_TRAIN_VAL_SPLIT_SHA256': state['audit'].get('train_val_split_sha256') or '',
             'ME_CACHE_DIR': str(cache_dir),
             'TMP': str(tmp_dir),
             'TEMP': str(tmp_dir),
@@ -891,11 +1226,13 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
     t0 = time.monotonic()
     exit_code = None
     error_msg = None
+    timed_out = False
     proc = OwnedProcess(argv, str(safe_path(cfg['code_dir'])), env, str(log_path))
     try:
         exit_code = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.terminate()
+        timed_out = True
         error_msg = f'训练超时（>{timeout:.1f}s），已终止进程树并保留日志'
     except Exception as exc:
         proc.terminate()
@@ -910,6 +1247,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
     artifacts = []
     notes = None
     cases_file = None
+    remote_run_id = None
 
     if error_msg is None and exit_code != 0:
         error_msg = f'训练脚本非零退出（exit_code={exit_code}），详见 train.log'
@@ -933,6 +1271,8 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
                     artifacts = [str(x) for x in res['artifacts']]
                 if isinstance(res.get('notes'), str):
                     notes = res['notes']
+                if isinstance(res.get('remote_run_id'), str) and res['remote_run_id'].strip():
+                    remote_run_id = res['remote_run_id'].strip()
                 # Optional cases.jsonl presence check (never mandatory for multi-class/global metrics)
                 cpath = res.get('cases_path')
                 cand_cases = inside(run_dir, cpath) if isinstance(cpath, str) and cpath else (run_dir / 'cases.jsonl')
@@ -941,7 +1281,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
             except Exception as exc:
                 error_msg = f'解析 result.json 失败: {exc}'
 
-    status_val = 'completed' if error_msg is None else 'failed'
+    status_val = 'completed' if error_msg is None else ('timed_out' if timed_out else 'failed')
     record.update(
         status=status_val,
         finished_at=timestamp(),
@@ -952,6 +1292,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
         artifacts=artifacts,
         notes=notes,
         cases_file=cases_file,
+        remote_run_id=remote_run_id,
         error=error_msg,
     )
     write_json(run_dir / 'record.json', record)
@@ -987,7 +1328,8 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
     with locked(root):
         state = load_state(root)
         cfg = read_json(root / 'config.json')
-        require(state.get('frozen') is None and state.get('status') != 'finalized',
+        _require_not_finalized(state, 'revise')
+        require(state.get('frozen') is None,
                 '当前方案已冻结或定稿，禁止自动修订路线')
         max_routes = int(cfg['budgets']['max_routes'])
         next_rev = int(state['route_revision']) + 1
@@ -1052,7 +1394,7 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
 
 
 # ---------------------------------------------------------------------------
-# 5. status
+# 5. status & read-only snapshot
 # ---------------------------------------------------------------------------
 
 def status(root: Path) -> dict:
@@ -1063,18 +1405,36 @@ def status(root: Path) -> dict:
     in_flight = []
     for t in state.get('tests', []):
         if _effective_test_status(t) == 'in_flight':
-            liveness = _check_pid_liveness(t.get('pid'), t.get('host'))
+            live_info = _check_record_liveness(t)
             in_flight.append({
                 'test_id': t.get('test_id'),
                 'attempt_id': t.get('attempt_id'),
                 'entry': t.get('entry'),
                 'route_revision': t.get('route_revision'),
                 'freeze_id': t.get('freeze_id'),
+                'phase': t.get('phase'),
+                'spawned': t.get('spawned'),
                 'pid': t.get('pid'),
+                'child_pid': t.get('child_pid'),
                 'host': t.get('host'),
                 'started_at': t.get('started_at') or t.get('time'),
-                'pid_liveness': liveness,
+                'pid_liveness': live_info['state'],
+                'liveness_reason': live_info['reason'],
             })
+    legacy_frozen = _is_legacy_frozen(state.get('frozen'))
+    legacy_guidance = None
+    if legacy_frozen:
+        if int(state.get('test_looks', 0)) == 0 and not (state.get('tests') or []):
+            legacy_guidance = (
+                '检测到缺少 freeze_id/snapshot 的历史冻结状态（test_looks=0, tests=[]）：'
+                '请先运行 `controller.py snapshot`，再执行绑定快照的 `pretest-check --verdict pass`，'
+                '随后运行 `controller.py freeze --rebind-legacy` 安全迁移。'
+            )
+        else:
+            legacy_guidance = (
+                '检测到缺少 freeze_id/snapshot 的历史冻结状态且已有锁定测试使用记录（test_looks>0 或 tests 非空）：'
+                '按防配额洗白原则禁止 --rebind-legacy，且禁止继续运行锁定测试。'
+            )
     return {
         'study_id': state['study_id'],
         'status': state['status'],
@@ -1082,6 +1442,7 @@ def status(root: Path) -> dict:
         'max_routes': cfg['budgets']['max_routes'],
         'audit_passed': bool((state.get('audit') or {}).get('passed')),
         'split_hash': (state.get('audit') or {}).get('split_hash'),
+        'train_val_split_sha256': (state.get('audit') or {}).get('train_val_split_sha256'),
         'primary_metric': cfg['primary_metric'],
         'training_spent_seconds': state['training_spent_seconds'],
         'training_remaining_seconds': round(max(0.0, rem_train), 2),
@@ -1090,10 +1451,37 @@ def status(root: Path) -> dict:
         'valid_entries': state.get('valid_entries', {}),
         'pretest_check': state.get('pretest_check'),
         'frozen': state.get('frozen'),
+        'legacy_frozen_missing_snapshot': legacy_frozen,
+        'legacy_frozen_guidance': legacy_guidance,
         'test_looks': state.get('test_looks', 0),
         'tests': state.get('tests', []),
         'in_flight_tests': in_flight,
         'needs_reconciliation': any(item['pid_liveness'] != 'alive' for item in in_flight),
+        'finalization_exception': state.get('finalization_exception'),
+    }
+
+
+def snapshot(root: Path) -> dict:
+    """Strictly read-only execution identity snapshot with ZERO file writes (no lock/temp files)."""
+    root = safe_path(root)
+    state = load_state(root)
+    cfg = read_json(root / 'config.json')
+    require(state.get('audit') and state['audit'].get('passed'), '划分审计尚未通过，无法生成执行身份快照')
+    snap = _compute_execution_snapshot(root, cfg, state, run_live_audit=False)
+    return {
+        'study_id': state['study_id'],
+        'route_id': snap['route_id'],
+        'route_revision': snap['route_revision'],
+        'snapshot_digest': snap['snapshot_digest'],
+        'code_sha256': snap['code_sha256'],
+        'config_sha256': snap['config_sha256'],
+        'split_hash': snap['split_hash'],
+        'train_val_split_sha256': snap['train_val_split_sha256'],
+        'val_run_ids': snap['val_run_ids'],
+        'entries_spec_sha256': snap['entries_spec_sha256'],
+        'valid_entries_sha256': snap['valid_entries_sha256'],
+        'code_identity': snap['code_identity'],
+        'split_identity': snap['split_identity'],
     }
 
 
@@ -1101,32 +1489,151 @@ def status(root: Path) -> dict:
 # 6. pretest-check (Single independent read-only check before freezing/testing)
 # ---------------------------------------------------------------------------
 
-def pretest_check(root: Path, reviewer: str, verdict: str, summary: str,
-                  checked_files: list[str] | None = None) -> dict:
+def _merge_expected_field(name: str, cli_val, tok_val):
+    if cli_val is not None and tok_val is not None:
+        if name == 'val_run_ids':
+            require(sorted(cli_val) == sorted(tok_val),
+                    f'CLI 参数 --expect-val-run-ids 与 verdict-token-file 中的 val_run_ids 冲突')
+        else:
+            require(cli_val == tok_val,
+                    f'CLI 参数与 verdict-token-file 中的 {name} 冲突 (cli={cli_val}, token={tok_val})')
+    return cli_val if cli_val is not None else tok_val
+
+
+def pretest_check(
+    root: Path,
+    reviewer: str,
+    verdict: str,
+    summary: str,
+    checked_files: list[str] | None = None,
+    *,
+    expect_snapshot_digest: str | None = None,
+    expect_route_id: str | None = None,
+    expect_route_revision: int | None = None,
+    expect_split_hash: str | None = None,
+    expect_code_sha256: str | None = None,
+    expect_config_sha256: str | None = None,
+    expect_val_run_ids: list[str] | None = None,
+    qa_message_id: str | None = None,
+    verdict_token_file: Path | None = None,
+    legacy_unverified: bool = False,
+) -> dict:
     root = safe_path(root)
     require(isinstance(reviewer, str) and reviewer.strip(), '请提供核查者标识（如独立子代理/审阅者名）')
     require(verdict in ('pass', 'block'), 'verdict 必须为 pass 或 block')
     require(isinstance(summary, str) and summary.strip(), '请写明核查结论与依据')
+
+    tok_data: dict = {}
+    if verdict_token_file is not None:
+        tp = safe_path(verdict_token_file)
+        require(tp.is_file(), f'verdict-token-file 不存在: {tp}')
+        tok_data = read_json(tp)
+        require(isinstance(tok_data, dict), 'verdict-token-file 必须为 JSON 对象')
+        if tok_data.get('verdict') is not None:
+            require(tok_data['verdict'] == verdict,
+                    f'CLI --verdict ({verdict}) 与 verdict-token-file ({tok_data["verdict"]}) 冲突')
+
+    exp_snap = _merge_expected_field('snapshot_digest', expect_snapshot_digest, tok_data.get('snapshot_digest'))
+    exp_rid = _merge_expected_field('route_id', expect_route_id, tok_data.get('route_id'))
+    exp_rrev = _merge_expected_field(
+        'route_revision',
+        expect_route_revision,
+        int(tok_data['route_revision']) if tok_data.get('route_revision') is not None else None,
+    )
+    exp_split = _merge_expected_field('split_hash', expect_split_hash, tok_data.get('split_hash'))
+    exp_code = _merge_expected_field('code_sha256', expect_code_sha256, tok_data.get('code_sha256'))
+    exp_cfg = _merge_expected_field('config_sha256', expect_config_sha256, tok_data.get('config_sha256'))
+    tok_runs = tok_data.get('val_run_ids')
+    if tok_runs is not None:
+        require(isinstance(tok_runs, list) and all(isinstance(x, str) and x for x in tok_runs),
+                'verdict-token-file 中的 val_run_ids 必须为非空字符串列表')
+    exp_runs = _merge_expected_field('val_run_ids', expect_val_run_ids, tok_runs)
+    merged_qa_msg_id = _merge_expected_field('qa_message_id', qa_message_id, tok_data.get('qa_message_id'))
+
+    if verdict == 'pass' and not legacy_unverified:
+        has_digest = bool(exp_snap and str(exp_snap).strip())
+        has_triple = bool(exp_rid and exp_split and (exp_runs is not None))
+        require(
+            has_digest or has_triple,
+            'pretest-check --verdict pass 必须绑定预期快照身份：请提供 --expect-snapshot-digest，'
+            '或同时提供 --expect-route-id / --expect-split-hash / --expect-val-run-ids，'
+            '或提供 --verdict-token-file（仅旧兼容测试允许 --legacy-unverified）',
+        )
+
     with locked(root):
         state = load_state(root)
         cfg = read_json(root / 'config.json')
+        _require_not_finalized(state, 'pretest-check')
+        frozen = state.get('frozen')
+        if frozen is not None:
+            require(
+                _is_legacy_frozen(frozen) and int(state.get('test_looks', 0)) == 0 and not (state.get('tests') or []),
+                '当前课题已冻结，禁止重新执行 pretest-check',
+            )
         require(state.get('audit') and state['audit'].get('passed'), '划分审计尚未通过，不能执行测试前核查')
-        snapshot = _compute_execution_snapshot(root, cfg, state)
+
+        live_snap = _compute_execution_snapshot(root, cfg, state, run_live_audit=True)
+
+        mismatches: list[str] = []
+        verified_expected: dict = {}
+        if exp_snap is not None:
+            verified_expected['snapshot_digest'] = exp_snap
+            if live_snap['snapshot_digest'] != exp_snap:
+                mismatches.append(f'snapshot_digest (expected={exp_snap[:12]}, live={live_snap["snapshot_digest"][:12]})')
+        if exp_rid is not None:
+            verified_expected['route_id'] = exp_rid
+            if live_snap['route_id'] != exp_rid:
+                mismatches.append(f'route_id (expected={exp_rid}, live={live_snap["route_id"]})')
+        if exp_rrev is not None:
+            verified_expected['route_revision'] = exp_rrev
+            if live_snap['route_revision'] != exp_rrev:
+                mismatches.append(f'route_revision (expected={exp_rrev}, live={live_snap["route_revision"]})')
+        if exp_split is not None:
+            verified_expected['split_hash'] = exp_split
+            if live_snap['split_hash'] != exp_split:
+                mismatches.append(f'split_hash (expected={exp_split[:12]}, live={live_snap["split_hash"][:12]})')
+        if exp_code is not None:
+            verified_expected['code_sha256'] = exp_code
+            if live_snap['code_sha256'] != exp_code:
+                mismatches.append(f'code_sha256 (expected={exp_code[:12]}, live={live_snap["code_sha256"][:12]})')
+        if exp_cfg is not None:
+            verified_expected['config_sha256'] = exp_cfg
+            if live_snap['config_sha256'] != exp_cfg:
+                mismatches.append(f'config_sha256 (expected={exp_cfg[:12]}, live={live_snap["config_sha256"][:12]})')
+        if exp_runs is not None:
+            sorted_exp = sorted(exp_runs)
+            verified_expected['val_run_ids'] = sorted_exp
+            if live_snap['val_run_ids'] != sorted_exp:
+                mismatches.append(f'val_run_ids (expected={sorted_exp}, live={live_snap["val_run_ids"]})')
+
+        if mismatches:
+            raise GateError(
+                f'pretest-check 预期身份与实时快照不一致（检测到检查与落盘间篡改/漂移），已拒绝登记：{"; ".join(mismatches)}'
+            )
+
         rec = {
             'reviewer': reviewer.strip(),
             'verdict': verdict,
+            'status': 'passed' if verdict == 'pass' else 'blocked',
             'summary': summary.strip(),
             'checked_files': list(checked_files or []),
+            'qa_message_id': merged_qa_msg_id.strip() if isinstance(merged_qa_msg_id, str) and merged_qa_msg_id.strip() else None,
+            'verified_expected': verified_expected,
+            'legacy_unverified': bool(legacy_unverified),
             'route_revision': state['route_revision'],
-            'route_id': snapshot['route_id'],
-            'code_commit': snapshot['code_identity']['git_short'],
-            'split_hash': snapshot['split_hash'],
-            'config_sha256': snapshot['config_sha256'],
-            'snapshot': snapshot,
+            'route_id': live_snap['route_id'],
+            'code_commit': live_snap['code_identity']['git_short'],
+            'code_sha256': live_snap['code_sha256'],
+            'split_hash': live_snap['split_hash'],
+            'train_val_split_sha256': live_snap['train_val_split_sha256'],
+            'config_sha256': live_snap['config_sha256'],
+            'val_run_ids': live_snap['val_run_ids'],
+            'snapshot': live_snap,
             'time': timestamp(),
         }
         write_json(root / 'evidence' / f'pretest-check-v{state["route_revision"]:02d}-{uuid.uuid4().hex[:6]}.json', rec)
         state['pretest_check'] = rec
+        state.setdefault('pretest_checks', []).append(rec)
         save_state(root, state, f'pretest_check_{verdict}')
         return rec
 
@@ -1135,17 +1642,42 @@ def pretest_check(root: Path, reviewer: str, verdict: str, summary: str,
 # 7. freeze (Author selects winning route & entries before locked test)
 # ---------------------------------------------------------------------------
 
-def freeze(root: Path, entry_ids: list[str], statement: str) -> dict:
+def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
+           *, rebind_legacy: bool = False) -> dict:
     root = safe_path(root)
-    require(bool(entry_ids), '请至少指定一个要冻结的条目 id')
-    require(isinstance(statement, str) and statement.strip(), '必须记录作者选定最终路线的确认语句')
     with locked(root):
         state = load_state(root)
         cfg = read_json(root / 'config.json')
-        require(state.get('frozen') is None, '当前课题已经冻结')
+        _require_not_finalized(state, 'freeze')
+
+        existing_frozen = state.get('frozen')
+        rebound_from_legacy = None
+        if existing_frozen is not None:
+            require(rebind_legacy, '当前课题已经冻结')
+            require(_is_legacy_frozen(existing_frozen),
+                    '当前冻结状态已包含完整 freeze_id 与 snapshot，无需也不允许 --rebind-legacy')
+            require(
+                int(state.get('test_looks', 0)) == 0 and len(state.get('tests') or []) == 0,
+                '历史冻结状态已消耗锁定测试次数或存在测试记录（test_looks>0 或 tests 非空），'
+                '严禁通过 --rebind-legacy 重绑以避免洗白锁定测试配额',
+            )
+            rebound_from_legacy = copy.deepcopy(existing_frozen)
+            if not entry_ids:
+                entry_ids = list(existing_frozen.get('entries') or [])
+            if not (isinstance(statement, str) and statement.strip()):
+                statement = str(existing_frozen.get('statement') or 'rebind legacy frozen state')
+
+        require(bool(entry_ids), '请至少指定一个要冻结的条目 id')
+        require(isinstance(statement, str) and statement.strip(), '必须记录作者选定最终路线的确认语句')
+
         check = state.get('pretest_check')
         require(check and check.get('verdict') == 'pass' and check.get('route_revision') == state['route_revision'],
                 '冻结前必须完成当前路线的独立测试前核查（pretest-check --verdict pass）')
+        if rebind_legacy:
+            require(
+                not check.get('legacy_unverified') and bool(check.get('verified_expected')),
+                '--rebind-legacy 要求先完成绑定预期快照的 pretest-check --verdict pass（禁止使用 --legacy-unverified）',
+            )
 
         valid = state.get('valid_entries', {})
         frozen_runs = {}
@@ -1157,6 +1689,7 @@ def freeze(root: Path, entry_ids: list[str], statement: str) -> dict:
             root, cfg, state,
             frozen_entries=list(entry_ids),
             frozen_runs=frozen_runs,
+            run_live_audit=True,
         )
         _assert_snapshot_parity(
             check.get('snapshot'),
@@ -1176,17 +1709,22 @@ def freeze(root: Path, entry_ids: list[str], statement: str) -> dict:
             'statement': statement.strip(),
             'pretest_check': check,
             'code_commit': current_snapshot['code_identity']['git_short'],
+            'code_sha256': current_snapshot['code_sha256'],
             'split_hash': current_snapshot['split_hash'],
+            'train_val_split_sha256': current_snapshot['train_val_split_sha256'],
             'config_sha256': current_snapshot['config_sha256'],
             'snapshot': current_snapshot,
+            'rebound_from_legacy': rebound_from_legacy,
             'time': timestamp(),
         }
         state['frozen'] = frozen_info
         state['status'] = 'frozen'
-        save_state(root, state, 'route_frozen_for_test')
+        save_state(root, state, 'route_rebound_legacy_for_test' if rebind_legacy else 'route_frozen_for_test')
         proj_root = find_project_root(root, state.get('project_root'))
-        sync_project_index(root, proj_root, state, cfg,
-                           f'已冻结最终路线 v{state["route_revision"]}（条目：{", ".join(entry_ids)}），待锁定测试')
+        sync_project_index(
+            root, proj_root, state, cfg,
+            f'{"重绑历史冻结" if rebind_legacy else "已冻结"}最终路线 v{state["route_revision"]}（条目：{", ".join(entry_ids)}），待锁定测试',
+        )
         return frozen_info
 
 
@@ -1214,14 +1752,36 @@ def _transition_test_record(root: Path, test_id: str, attempt_id: str, updates: 
         return copy.deepcopy(target)
 
 
+def _update_in_flight_child(root: Path, test_id: str, attempt_id: str, child_pid: int,
+                            child_token: str | None) -> None:
+    with locked(root):
+        state = load_state(root)
+        for rec in state.get('tests', []):
+            if rec.get('test_id') == test_id and rec.get('attempt_id') == attempt_id:
+                rec['child_pid'] = child_pid
+                rec['child_proc_create_token'] = child_token
+                test_dir = Path(rec['test_dir'])
+                if test_dir.is_dir():
+                    write_json(test_dir / 'summary.json', rec)
+                save_state(root, state, f'locked_test_child_spawned:{rec.get("entry")}:{test_id}:pid={child_pid}')
+                break
+
+
 def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后统一评估锁定测试集') -> dict:
     root = safe_path(root)
+    first_proc: OwnedProcess | None = None
     with locked(root):
         state = load_state(root)
         cfg = read_json(root / 'config.json')
+        _require_not_finalized(state, 'test')
         require(cfg['test']['policy'] == 'locked', '当前配置未设锁定测试集（test.policy=none）')
         frozen = state.get('frozen')
         require(frozen is not None, '必须先通过 pretest-check 并 freeze 最终路线后，才允许运行锁定测试集')
+        require(
+            not _is_legacy_frozen(frozen),
+            '检测到缺少 freeze_id/snapshot 的历史冻结状态（legacy_frozen_missing_snapshot），'
+            '按 fail-closed 原则拒绝运行锁定测试；若 test_looks==0 且 tests 为空，请先完成绑定 pretest-check 后执行 freeze --rebind-legacy',
+        )
         require(entry_id in frozen['entries'], f'条目 {entry_id} 不在已冻结清单中: {frozen["entries"]}')
 
         freeze_id = frozen.get('freeze_id')
@@ -1231,48 +1791,59 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
                 continue
             st = _effective_test_status(rec)
             if st == 'in_flight':
-                liveness = _check_pid_liveness(rec.get('pid'), rec.get('host'))
-                if liveness == 'alive':
+                live_info = _check_record_liveness(rec)
+                if live_info['state'] == 'alive':
                     raise GateError(
                         f'条目 {entry_id} 的锁定测试 ({rec.get("test_id")}) 正在执行中'
-                        f'（status=in_flight, pid={rec.get("pid")}, started_at={rec.get("started_at")}），'
-                        f'严禁并发重复评估锁定测试集'
+                        f'（status=in_flight, pid={rec.get("pid")}, child_pid={rec.get("child_pid")}, '
+                        f'started_at={rec.get("started_at")}），严禁并发重复评估锁定测试集'
                     )
-                if liveness == 'dead':
+                if live_info['state'] == 'dead':
                     raise GateError(
                         f'条目 {entry_id} 存在异常中断的 in_flight 锁定测试记录 ({rec.get("test_id")}, '
-                        f'pid={rec.get("pid")})，需先通过 reconcile-test 显式和解后再决定后续操作'
+                        f'pid={rec.get("pid")}, reason={live_info["reason"]})，需先通过 reconcile-test 显式和解后再决定后续操作'
                     )
                 raise GateError(
                     f'条目 {entry_id} 存在存活状态不可确认的 in_flight 锁定测试记录 ({rec.get("test_id")}, '
-                    f'pid={rec.get("pid")}, liveness=unknown)，按 fail-closed 原则阻断重复测试'
+                    f'pid={rec.get("pid")}, reason={live_info["reason"]})，按 fail-closed 原则阻断重复测试'
                 )
             if st in ('completed', 'passed'):
                 raise GateError(f'条目 {entry_id} 在当前冻结路线已完成锁定测试 ({rec.get("test_id")})，不重复消耗查看次数')
             if st == 'reconciled_consumed':
                 raise GateError(
-                    f'条目 {entry_id} 的锁定测试 ({rec.get("test_id")}) 此前中断时已产出测试输出并经和解消费'
-                    f'（status=reconciled_consumed），禁止静默重跑'
+                    f'条目 {entry_id} 的锁定测试 ({rec.get("test_id")}) 此前已触发执行或产生输出并经和解消费'
+                    f'（status=reconciled_consumed, quota_consumed=True），禁止静默重跑'
                 )
-            if st == 'failed':
-                prior_landed = list(rec.get('landed_outputs') or [])
-                if not prior_landed and rec.get('test_dir'):
-                    insp = _inspect_test_outputs(
-                        Path(rec['test_dir']),
-                        list(rec.get('expected_output_paths') or []) + list(rec.get('expected_cases_paths') or []),
-                    )
-                    prior_landed = insp['landed_outputs']
-                if prior_landed:
+            if rec.get('quota_consumed') is True:
+                raise GateError(
+                    f'条目 {entry_id} 的锁定测试配额已永久消费 ({rec.get("test_id")}, status={st}, '
+                    f'quota_consumed=True），严禁重复评估锁定测试集'
+                )
+            if st in ('failed', 'timed_out'):
+                # Fail-closed: any post-spawn failure, timeout, indeterminate spawned flag, or test_dir evidence
+                # permanently consumes the locked-test quota.
+                insp = _inspect_test_evidence(
+                    Path(rec['test_dir']) if rec.get('test_dir') else None,
+                    list(rec.get('expected_output_paths') or []) + list(rec.get('expected_cases_paths') or []),
+                )
+                if rec.get('spawned') is not False or rec.get('quota_consumed') is not False or insp['has_post_spawn_evidence']:
                     raise GateError(
-                        f'条目 {entry_id} 先前失败的锁定测试 ({rec.get("test_id")}) 已产生测试输出文件'
-                        f'（{len(prior_landed)} 个），按锁定测试保护原则禁止静默重跑'
+                        f'条目 {entry_id} 先前启动后的锁定测试 ({rec.get("test_id")}, status={st}, '
+                        f'spawned={rec.get("spawned")}) 已永久消费锁定测试配额（quota_consumed=True），禁止重跑'
+                    )
+            if st == 'reconciled_aborted':
+                if rec.get('quota_consumed') is not False or rec.get('spawned') is not False:
+                    raise GateError(
+                        f'条目 {entry_id} 的历史和解记录 ({rec.get("test_id")}) 无法证明零启动中止，按 fail-closed 原则禁止重跑'
                     )
 
-        # Verify cryptographic/snapshot parity freshly on disk BEFORE reserving or spawning anything.
+        # Verify FULL recursive cryptographic snapshot parity inside THIS SAME locked(root) critical section
+        # right before transitioning to spawned=True and launching the first child process (zero check-to-spawn gap).
         current_snapshot = _compute_execution_snapshot(
             root, cfg, state,
             frozen_entries=list(frozen['entries']),
             frozen_runs=frozen['run_ids_by_entry'],
+            run_live_audit=True,
         )
         _assert_snapshot_parity(
             frozen.get('snapshot'),
@@ -1283,6 +1854,22 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
         )
 
         run_ids = list(frozen['run_ids_by_entry'][entry_id])
+        require(bool(run_ids), f'冻结条目 {entry_id} 缺少有效的 run_ids')
+        audit_path = safe_path(state['audit']['path'])
+        audit_data = read_json(audit_path)
+        expected_test_ids = set(audit_data['splits']['test']['group_ids'])
+        locked_split_hash = state['audit']['split_hash']
+        locked_tv_sha = state['audit'].get('train_val_split_sha256') or ''
+        py = str(safe_path(cfg['environment']['python']))
+        code_dir_str = str(safe_path(cfg['code_dir']))
+
+        # Validate all run records and prepare command plan BEFORE persisting reservation.
+        run_plan = []
+        for rid in run_ids:
+            rdir = root / 'runs' / rid
+            rrec = read_json(rdir / 'record.json')
+            run_plan.append((rid, rdir, rrec['seed']))
+
         state['test_looks'] = int(state.get('test_looks', 0)) + 1
         look_num = state['test_looks']
         test_id = f't-{uuid.uuid4().hex[:8]}'
@@ -1292,7 +1879,10 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
         started_at = timestamp()
         expected_outputs = [str(test_dir / rid / 'result.json') for rid in run_ids]
         expected_cases = [str(test_dir / rid / 'cases.jsonl') for rid in run_ids]
+        ctrl_pid = os.getpid()
+        ctrl_token = get_process_create_token(ctrl_pid)
 
+        # Phase 1: Durable pre_spawn reservation (NO child subdirs, NO logs, NO remote_execution.json yet).
         reservation = {
             'test_id': test_id,
             'attempt_id': attempt_id,
@@ -1301,9 +1891,17 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
             'route_revision': frozen_rev,
             'look_number': look_num,
             'status': 'in_flight',
-            'pid': os.getpid(),
+            'phase': 'pre_spawn',
+            'spawned': False,
+            'quota_consumed': False,
+            'pid': ctrl_pid,
+            'proc_create_token': ctrl_token,
+            'child_pid': None,
+            'child_proc_create_token': None,
             'host': socket.gethostname(),
+            'remote_run_id': None,
             'started_at': started_at,
+            'spawned_at': None,
             'finished_at': None,
             'time': started_at,
             'rationale': rationale,
@@ -1320,91 +1918,156 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
         }
         state['tests'].append(reservation)
         write_json(test_dir / 'summary.json', reservation)
-        save_state(root, state, f'locked_test_in_flight:{entry_id}:{test_id}')
-        audit_path = Path(state['audit']['path'])
-        locked_split_hash = state['audit']['split_hash']
+        save_state(root, state, f'locked_test_pre_spawn:{entry_id}:{test_id}')
 
-    audit_data = read_json(audit_path)
-    expected_test_ids = set(audit_data['splits']['test']['group_ids'])
-    py = str(safe_path(cfg['environment']['python']))
+        # Phase 2: Transition durably to spawned=True, quota_consumed=True and launch first child
+        # inside the SAME locked(root) critical section (zero check-to-spawn gap).
+        first_rid, first_rdir, first_seed = run_plan[0]
+        first_out_dir = test_dir / first_rid
+        first_out_dir.mkdir(parents=True)
+        first_argv = _expand_argv(cfg['test']['command'], {
+            '{python}': py,
+            '{run_dir}': str(first_rdir),
+            '{output}': str(first_out_dir),
+            '{entry}': entry_id,
+            '{seed}': str(first_seed),
+        })
+        first_env = _build_env(cfg, {
+            'ME_PHASE': 'test',
+            'ME_ENTRY': entry_id,
+            'ME_SEED': str(first_seed),
+            'ME_RUN_ID': first_rid,
+            'ME_RUN_DIR': str(first_rdir),
+            'ME_OUTPUT_DIR': str(first_out_dir),
+            'ME_STUDY_ROOT': str(root),
+            'ME_DEVICE': cfg['environment']['device'],
+            'ME_SPLIT_HASH': locked_split_hash,
+            'ME_TRAIN_VAL_SPLIT_SHA256': locked_tv_sha,
+        })
+
+        reservation.update({
+            'phase': 'spawned',
+            'spawned': True,
+            'quota_consumed': True,
+            'spawned_at': timestamp(),
+        })
+        write_json(test_dir / 'summary.json', reservation)
+        save_state(root, state, f'locked_test_spawned:{entry_id}:{test_id}')
+
+        def _on_first_spawn(cpid: int, ctok: str | None) -> None:
+            reservation['child_pid'] = cpid
+            reservation['child_proc_create_token'] = ctok
+            write_json(test_dir / 'summary.json', reservation)
+            save_state(root, state, f'locked_test_child_spawned:{entry_id}:{test_id}:pid={cpid}')
+
+        spawn_exc: Exception | None = None
+        try:
+            first_proc = OwnedProcess(
+                first_argv, code_dir_str, first_env, str(first_out_dir / 'test.log'),
+                on_spawn=_on_first_spawn,
+            )
+        except Exception as exc:
+            spawn_exc = exc
+
     pm_name = cfg['primary_metric']['name']
     higher = cfg['primary_metric']['direction'] == 'higher'
 
     per_run = []
     exit_codes: dict[str, int | None] = {}
     error_msg = None
+    timed_out = False
     interrupted_exc: BaseException | None = None
 
     try:
-        for rid in run_ids:
-            rdir = root / 'runs' / rid
-            rrec = read_json(rdir / 'record.json')
-            out_dir = test_dir / rid
-            out_dir.mkdir(parents=True)
-            argv = _expand_argv(cfg['test']['command'], {
-                '{python}': py,
-                '{run_dir}': str(rdir),
-                '{output}': str(out_dir),
-                '{entry}': entry_id,
-                '{seed}': str(rrec['seed']),
-            })
-            env = _build_env(cfg, {
-                'ME_PHASE': 'test',
-                'ME_RUN_ID': rid,
-                'ME_RUN_DIR': str(rdir),
-                'ME_OUTPUT_DIR': str(out_dir),
-                'ME_DEVICE': cfg['environment']['device'],
-                'ME_SPLIT_HASH': locked_split_hash,
-            })
-            proc = OwnedProcess(argv, str(safe_path(cfg['code_dir'])), env, str(out_dir / 'test.log'))
-            try:
-                code = proc.wait(timeout=float(cfg['test'].get('timeout_seconds', 600)))
-                exit_codes[rid] = code
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                exit_codes[rid] = None
-                error_msg = f'测试脚本超时（run={rid}）'
-                break
-            except BaseException:
-                proc.terminate()
-                raise
-            finally:
-                proc.close()
+        if spawn_exc is not None:
+            error_msg = f'启动测试子进程失败（run={run_plan[0][0]}）: {type(spawn_exc).__name__}: {spawn_exc}'
+        else:
+            for idx, (rid, rdir, rseed) in enumerate(run_plan):
+                out_dir = test_dir / rid
+                if idx == 0:
+                    proc = first_proc
+                    first_proc = None
+                else:
+                    out_dir.mkdir(parents=True)
+                    argv = _expand_argv(cfg['test']['command'], {
+                        '{python}': py,
+                        '{run_dir}': str(rdir),
+                        '{output}': str(out_dir),
+                        '{entry}': entry_id,
+                        '{seed}': str(rseed),
+                    })
+                    env = _build_env(cfg, {
+                        'ME_PHASE': 'test',
+                        'ME_ENTRY': entry_id,
+                        'ME_SEED': str(rseed),
+                        'ME_RUN_ID': rid,
+                        'ME_RUN_DIR': str(rdir),
+                        'ME_OUTPUT_DIR': str(out_dir),
+                        'ME_STUDY_ROOT': str(root),
+                        'ME_DEVICE': cfg['environment']['device'],
+                        'ME_SPLIT_HASH': locked_split_hash,
+                        'ME_TRAIN_VAL_SPLIT_SHA256': locked_tv_sha,
+                    })
+                    proc = OwnedProcess(
+                        argv, code_dir_str, env, str(out_dir / 'test.log'),
+                        on_spawn=lambda cpid, ctok: _update_in_flight_child(root, test_id, attempt_id, cpid, ctok),
+                    )
+                assert proc is not None
+                try:
+                    code = proc.wait(timeout=float(cfg['test'].get('timeout_seconds', 600)))
+                    exit_codes[rid] = code
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    exit_codes[rid] = None
+                    timed_out = True
+                    error_msg = f'测试脚本超时（run={rid}）'
+                    break
+                except BaseException:
+                    proc.terminate()
+                    raise
+                finally:
+                    proc.close()
 
-            if code != 0:
-                error_msg = f'测试脚本非零退出（run={rid}, exit_code={code}）'
-                break
-            res_path = out_dir / 'result.json'
-            if not res_path.is_file():
-                error_msg = f'测试脚本未生成 result.json（run={rid}）'
-                break
-            try:
-                res = read_json(res_path)
-                raw_metrics = res.get('metrics', {})
-                pval = number(raw_metrics.get(pm_name), f'test metrics.{pm_name}')
-                cases_p = out_dir / 'cases.jsonl'
-                if cases_p.is_file():
-                    # Verify case_id coverage matches audited test split whenever cases.jsonl is provided
-                    seen_ids = set()
-                    for line in cases_p.read_text(encoding='utf-8').splitlines():
-                        if line.strip():
-                            seen_ids.add(json.loads(line)['case_id'])
-                    require(seen_ids == expected_test_ids, '测试 cases.jsonl 的 case_id 与划分审计 test 分组不一致')
-                per_run.append({
-                    'run_id': rid,
-                    'seed': rrec['seed'],
-                    'primary_value': pval,
-                    'metrics': {k: float(v) for k, v in raw_metrics.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
-                    'cases_file': str(cases_p) if cases_p.is_file() else None,
-                })
-            except Exception as exc:
-                error_msg = f'测试结果校验失败（run={rid}）: {exc}'
-                break
+                if code != 0:
+                    error_msg = f'测试脚本非零退出（run={rid}, exit_code={code}）'
+                    break
+                res_path = out_dir / 'result.json'
+                if not res_path.is_file():
+                    error_msg = f'测试脚本未生成 result.json（run={rid}）'
+                    break
+                try:
+                    res = read_json(res_path)
+                    raw_metrics = res.get('metrics', {})
+                    pval = number(raw_metrics.get(pm_name), f'test metrics.{pm_name}')
+                    cases_p = out_dir / 'cases.jsonl'
+                    if cases_p.is_file():
+                        seen_ids = set()
+                        for line in cases_p.read_text(encoding='utf-8').splitlines():
+                            if line.strip():
+                                seen_ids.add(json.loads(line)['case_id'])
+                        require(seen_ids == expected_test_ids, '测试 cases.jsonl 的 case_id 与划分审计 test 分组不一致')
+                    per_run.append({
+                        'run_id': rid,
+                        'seed': rseed,
+                        'primary_value': pval,
+                        'metrics': {k: float(v) for k, v in raw_metrics.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
+                        'cases_file': str(cases_p) if cases_p.is_file() else None,
+                        'remote_run_id': res.get('remote_run_id'),
+                    })
+                except Exception as exc:
+                    error_msg = f'测试结果校验失败（run={rid}）: {exc}'
+                    break
     except Exception as exc:
         error_msg = f'测试执行异常: {type(exc).__name__}: {exc}'
     except BaseException as exc:
         interrupted_exc = exc
         error_msg = f'测试执行被中断: {type(exc).__name__}'
+    finally:
+        if first_proc is not None:
+            try:
+                first_proc.terminate()
+            finally:
+                first_proc.close()
 
     summary = None
     if error_msg is None and per_run:
@@ -1418,19 +2081,46 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
             'per_run': per_run,
         }
 
-    insp = _inspect_test_outputs(test_dir, expected_outputs + expected_cases)
+    insp = _inspect_test_evidence(test_dir, expected_outputs + expected_cases)
+    remote_run_id = None
+    if insp['remote_execution_files']:
+        try:
+            handles = _read_remote_handles(insp['remote_execution_files'])
+            for h in handles:
+                if h.get('remote_run_id'):
+                    remote_run_id = h['remote_run_id']
+                    break
+        except GateError:
+            pass
+    if remote_run_id is None:
+        for pr in per_run:
+            if pr.get('remote_run_id'):
+                remote_run_id = pr['remote_run_id']
+                break
+
     finished_at = timestamp()
-    terminal_status = 'completed' if (error_msg is None and summary is not None) else 'failed'
+    if error_msg is None and summary is not None:
+        terminal_status = 'completed'
+    elif timed_out:
+        terminal_status = 'timed_out'
+    else:
+        terminal_status = 'failed'
+
     note = (f'锁定测试 `{entry_id}`：{pm_name}={summary["mean"]:.4g} ± {summary["sd"]:.4g}（仅报告）'
-            if summary else f'锁定测试 `{entry_id}` 失败：{error_msg}')
+            if summary else f'锁定测试 `{entry_id}` {terminal_status}（配额已永久消费）：{error_msg}')
     final_rec = _transition_test_record(
         root, test_id, attempt_id,
         updates={
             'status': terminal_status,
+            'phase': 'spawned',
+            'spawned': True,
+            'quota_consumed': True,
+            'remote_run_id': remote_run_id,
             'finished_at': finished_at,
             'time': finished_at,
             'exit_codes': exit_codes,
             'landed_outputs': insp['landed_outputs'],
+            'nonempty_logs': insp['nonempty_logs'],
             'summary': summary,
             'error': error_msg,
         },
@@ -1443,20 +2133,33 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
     return final_rec
 
 
-def reconcile_test(root: Path, entry_id: str | None = None, test_id: str | None = None,
-                   reason: str = '') -> dict:
+def reconcile_test(
+    root: Path,
+    entry_id: str | None = None,
+    test_id: str | None = None,
+    reason: str = '',
+    *,
+    confirm_remote_terminated: bool = False,
+    remote_terminal_receipt: Path | None = None,
+) -> dict:
     """Explicit, fail-closed reconciliation for an orphaned in_flight locked-test record.
 
     Semantics:
-      - Fail closed (raise GateError, leave record in_flight) if recorded PID is alive or
-        liveness is unverifiable (e.g. invalid PID, remote host, permission/OS error).
-      - Once confirmed dead:
-        * If ANY test output/prediction/metric file landed OR test_dir is missing (cannot
-          prove zero outputs), transition to status='reconciled_consumed' (allows_rerun=False),
-          permanently consuming this locked-test attempt to prevent silent retries.
-        * ONLY when confirmed dead AND test_dir exists AND zero test outputs landed,
-          transition to status='reconciled_aborted' (allows_rerun=True), recording the
-          full interruption audit trail while permitting an explicit fresh run_test.
+      - Fail closed (raise GateError, leave record in_flight) if recorded controller/child PID is
+        alive (matching OS proc_create_token) OR liveness is indeterminate (missing/unverifiable
+        create token, host mismatch, OS probe failure).
+      - Recognize PID reuse (same alive PID on host with DIFFERENT live proc_create_token) as
+        confirmed dead so orphaned records do not wedge.
+      - Inspect remote_execution.json handles: persist remote_run_id; if remote state is
+        'running'/'unknown', block unless --confirm-remote-terminated and a valid matching
+        --remote-terminal-receipt JSON file are provided.
+      - Quota consumption (BLOCKER 1):
+        * Mark status='reconciled_aborted' (quota_consumed=False, allows_rerun=True) ONLY when
+          provable pre-spawn abort occurred: record.get('spawned') is False, zero remote_execution
+          handles / remote_run_id, test_dir exists, AND zero child files/subdirs/non-empty logs!
+        * In ALL other cases (spawned=True, spawned missing/indeterminate, remote run launched,
+          missing test_dir, or ANY child file/subdir/non-empty log), mark status='reconciled_consumed'
+          (quota_consumed=True, allows_rerun=False), permanently blocking retries!
     """
     root = safe_path(root)
     with locked(root):
@@ -1473,64 +2176,122 @@ def reconcile_test(root: Path, entry_id: str | None = None, test_id: str | None 
                 f'找到多条匹配的 in_flight 记录 ({[c.get("test_id") for c in candidates]})，请指定 --test-id 或 --entry')
 
         rec = candidates[0]
-        pid = rec.get('pid')
-        host = rec.get('host')
-        liveness = _check_pid_liveness(pid, host)
-        if liveness == 'alive':
+        live_info = _check_record_liveness(rec)
+        if live_info['state'] == 'alive':
             raise GateError(
-                f'锁定测试记录 {rec.get("test_id")} (entry={rec.get("entry")}, pid={pid}) 所属进程仍在运行，'
+                f'锁定测试记录 {rec.get("test_id")} (entry={rec.get("entry")}, pid={rec.get("pid")}, '
+                f'child_pid={rec.get("child_pid")}) 所属进程仍在运行（{live_info["reason"]}），'
                 f'按 fail-closed 原则拒绝和解'
             )
-        if liveness != 'dead':
+        if live_info['state'] != 'dead':
             raise GateError(
-                f'锁定测试记录 {rec.get("test_id")} (entry={rec.get("entry")}, pid={pid}, host={host}) '
-                f'进程存活状态不可确认（liveness={liveness}），按 fail-closed 原则拒绝和解'
+                f'锁定测试记录 {rec.get("test_id")} (entry={rec.get("entry")}, pid={rec.get("pid")}, '
+                f'host={rec.get("host")}) 进程存活状态不可确认（{live_info["reason"]}），'
+                f'按 fail-closed 原则拒绝和解'
             )
 
         test_dir = Path(rec['test_dir']) if rec.get('test_dir') else None
         expected = list(rec.get('expected_output_paths') or []) + list(rec.get('expected_cases_paths') or [])
-        insp = _inspect_test_outputs(test_dir, expected)
-        landed = insp['landed_outputs']
+        insp = _inspect_test_evidence(test_dir, expected)
         dir_exists = insp['test_dir_exists']
+        remote_handles = _read_remote_handles(insp['remote_execution_files']) if insp['remote_execution_files'] else []
+
+        discovered_remote_ids = [h['remote_run_id'] for h in remote_handles if h.get('remote_run_id')]
+        remote_run_id = rec.get('remote_run_id') or (discovered_remote_ids[0] if discovered_remote_ids else None)
+        if remote_run_id and not rec.get('remote_run_id'):
+            rec['remote_run_id'] = remote_run_id
+
+        # Check active/unknown remote handles before permitting reconciliation.
+        receipt_record = None
+        active_remote = [h for h in remote_handles if h['state'] not in _REMOTE_TERMINAL_STATES]
+        if active_remote:
+            require(
+                confirm_remote_terminated and remote_terminal_receipt is not None,
+                f'检测到远端执行句柄仍处于未终结状态 ({[(h["remote_run_id"], h["state"]) for h in active_remote]})，'
+                f'必须同时提供 --confirm-remote-terminated 与 --remote-terminal-receipt <json> 后方可和解',
+            )
+            rp = safe_path(remote_terminal_receipt)
+            require(rp.is_file(), f'远端终止回执文件不存在: {rp}')
+            try:
+                rdoc = read_json(rp)
+            except Exception as exc:
+                raise GateError(f'无法解析远端终止回执 JSON: {exc}') from exc
+            require(isinstance(rdoc, dict), '远端终止回执必须为 JSON 对象')
+            r_state = str(rdoc.get('state') or '').strip().lower()
+            require(r_state in _REMOTE_TERMINAL_STATES,
+                    f'远端终止回执 state ({r_state}) 不是终结状态（需属于 {sorted(_REMOTE_TERMINAL_STATES)}）')
+            for h in active_remote:
+                if h.get('remote_run_id'):
+                    require(
+                        rdoc.get('remote_run_id') == h['remote_run_id'],
+                        f'远端终止回执 remote_run_id ({rdoc.get("remote_run_id")}) 与记录 ({h["remote_run_id"]}) 不匹配',
+                    )
+            receipt_record = {'path': str(rp), 'sha256': sha256_file(rp), 'remote_run_id': rdoc.get('remote_run_id'), 'state': r_state}
+
+        spawned_flag = rec.get('spawned')
+        provable_pre_spawn_abort = (
+            spawned_flag is False
+            and remote_run_id is None
+            and not remote_handles
+            and dir_exists
+            and not insp['has_post_spawn_evidence']
+        )
 
         reconciled_at = timestamp()
-        if landed or not dir_exists:
-            new_status = 'reconciled_consumed'
-            outcome = 'consumed_outputs_landed' if landed else 'consumed_missing_test_dir'
-            allows_rerun = False
-            default_reason = (
-                f'中断的锁定测试已产出 {len(landed)} 个输出/指标文件，按锁定测试一次性原则消费本次机会（禁止重跑）'
-                if landed else
-                '中断的锁定测试目录缺失，无法证明零输出落盘，按 fail-closed 原则消费本次机会（禁止重跑）'
-            )
-            err_msg = (
-                '锁定测试中断前已有输出落盘，经 reconcile-test 和解后标记为已消费（reconciled_consumed）'
-                if landed else
-                '锁定测试目录缺失且进程已中断，经 reconcile-test fail-closed 和解为已消费（reconciled_consumed）'
-            )
-        else:
+        if provable_pre_spawn_abort:
             new_status = 'reconciled_aborted'
-            outcome = 'aborted_no_output'
+            outcome = 'aborted_pre_spawn_no_output'
             allows_rerun = True
-            default_reason = '已确认中断进程终止且零测试输出/指标落盘，归档中断记录并允许显式重跑'
-            err_msg = '锁定测试进程中断且确认无输出落盘，经 reconcile-test 归档（reconciled_aborted）'
+            quota_consumed = False
+            default_reason = '已确认进程在 pre_spawn 阶段终止（spawned=False）且无任何子目录/日志/输出/远端句柄，归档并允许显式重跑'
+            err_msg = '锁定测试在启动子进程前中断（spawned=False, 零产物），经 reconcile-test 归档（reconciled_aborted）'
+        else:
+            new_status = 'reconciled_consumed'
+            if remote_handles or remote_run_id:
+                outcome = 'consumed_remote_launched'
+            elif not dir_exists:
+                outcome = 'consumed_missing_test_dir'
+            elif spawned_flag is True:
+                outcome = 'consumed_post_spawn'
+            elif spawned_flag is not False:
+                outcome = 'consumed_indeterminate_spawn_state'
+            else:
+                outcome = 'consumed_test_dir_evidence'
+            allows_rerun = False
+            quota_consumed = True
+            default_reason = (
+                f'中断的锁定测试无法证明零启动（spawned={spawned_flag}, remote_run_id={remote_run_id}, '
+                f'evidence={insp["has_post_spawn_evidence"]}, dir_exists={dir_exists}），按一次性锁定原则永久消费配额（禁止重跑）'
+            )
+            err_msg = f'锁定测试已触发启动或存在执行痕迹（outcome={outcome}），经 reconcile-test 标记为已消费（reconciled_consumed）'
 
         reconcile_info = {
             'reconciled_at': reconciled_at,
             'outcome': outcome,
-            'pid_checked': pid,
-            'host_checked': host,
-            'pid_liveness': liveness,
+            'pid_checked': rec.get('pid'),
+            'child_pid_checked': rec.get('child_pid'),
+            'host_checked': rec.get('host'),
+            'pid_liveness': live_info['state'],
+            'liveness_reason': live_info['reason'],
+            'spawned': spawned_flag,
+            'remote_run_id': remote_run_id,
+            'remote_terminal_receipt': receipt_record,
             'test_dir_exists': dir_exists,
-            'landed_outputs': landed,
+            'landed_outputs': insp['landed_outputs'],
+            'nonempty_logs': insp['nonempty_logs'],
+            'child_subdirs': insp['child_subdirs'],
+            'quota_consumed': quota_consumed,
             'allows_rerun': allows_rerun,
             'reason': reason.strip() if isinstance(reason, str) and reason.strip() else default_reason,
         }
         rec.update({
             'status': new_status,
+            'quota_consumed': quota_consumed,
+            'remote_run_id': remote_run_id,
             'finished_at': reconciled_at,
             'time': reconciled_at,
-            'landed_outputs': landed,
+            'landed_outputs': insp['landed_outputs'],
+            'nonempty_logs': insp['nonempty_logs'],
             'error': err_msg,
             'reconciliation': reconcile_info,
         })
@@ -1545,17 +2306,20 @@ def reconcile_test(root: Path, entry_id: str | None = None, test_id: str | None 
             'route_revision': rec.get('route_revision'),
             'freeze_id': rec.get('freeze_id'),
             'new_status': new_status,
+            'quota_consumed': quota_consumed,
             'reconciliation': reconcile_info,
         })
         save_state(root, state, f'locked_test_reconciled:{rec.get("entry")}:{rec["test_id"]}:{new_status}')
         proj_root = find_project_root(root, state.get('project_root'))
         sync_project_index(
             root, proj_root, state, cfg,
-            f'和解中断的锁定测试 `{rec.get("entry")}` ({rec["test_id"]}) -> `{new_status}`（allows_rerun={allows_rerun}）',
+            f'和解中断的锁定测试 `{rec.get("entry")}` ({rec["test_id"]}) -> `{new_status}`（quota_consumed={quota_consumed}, allows_rerun={allows_rerun}）',
         )
         return {
+            'ok': True,
             'test_record': copy.deepcopy(rec),
             'audit_path': str(audit_file),
+            'quota_consumed': quota_consumed,
             'allows_rerun': allows_rerun,
         }
 
@@ -1627,6 +2391,7 @@ def export_report(root: Path) -> dict:
         'frozen': state.get('frozen'),
         'test_looks': state.get('test_looks', 0),
         'tests': state.get('tests', []),
+        'finalization_exception': state.get('finalization_exception'),
         'runs': all_runs,
     }
     write_json(root / 'report.json', report_data)
@@ -1677,6 +2442,12 @@ def export_report(root: Path) -> dict:
         f'- **测试集累计查看次数**：`{state.get("test_looks", 0)}`',
         '',
     ]
+    fin_exc = state.get('finalization_exception')
+    if fin_exc:
+        md += [
+            f'- **例外定稿审批**：approved_by=`{fin_exc.get("approved_by")}` ｜ reason=`{fin_exc.get("allow_incomplete_test_reason")}` ｜ incomplete_entries=`{", ".join(fin_exc.get("incomplete_entries") or [])}`',
+            '',
+        ]
     if state.get('tests'):
         md += [f'| 测试 ID | 条目 | 路线 | 查看次序 | 测试集 {pm}（均值 ± SD） | 状态 |', '|---|---|---|---|---|---|']
         for t in state['tests']:
@@ -1691,6 +2462,8 @@ def export_report(root: Path) -> dict:
                 st_s = f'已和解消费 (reconciled_consumed): {t.get("error")}'
             elif eff == 'reconciled_aborted':
                 st_s = f'已和解中止 (reconciled_aborted): {t.get("error")}'
+            elif eff == 'timed_out':
+                st_s = f'超时（配额已消费）: {t.get("error")}'
             else:
                 st_s = f'失败: {t.get("error")}'
             md.append(f'| `{t["test_id"]}` | `{t["entry"]}` | v{t["route_revision"]} | #{t["look_number"]} | {val_s} | {st_s} |')
@@ -1720,20 +2493,70 @@ def export_report(root: Path) -> dict:
     }
 
 
-def finalize_study(root: Path, plan_file: Path | None = None, mark_rework: bool = True) -> dict:
+def finalize_study(
+    root: Path,
+    plan_file: Path | None = None,
+    mark_rework: bool = True,
+    *,
+    allow_incomplete_test_reason: str | None = None,
+    approved_by: str | None = None,
+) -> dict:
     root = safe_path(root)
     with locked(root):
         state = load_state(root)
         cfg = read_json(root / 'config.json')
-        require(state.get('frozen') is not None, '请先执行 freeze 冻结最终路线后再定稿收口')
+        _require_not_finalized(state, 'finalize')
+        frozen = state.get('frozen')
+        require(frozen is not None, '请先执行 freeze 冻结最终路线后再定稿收口')
+        require(
+            not _is_legacy_frozen(frozen),
+            '历史冻结状态缺少 freeze_id/snapshot（legacy_frozen_missing_snapshot），禁止直接定稿',
+        )
+        require(
+            int(frozen['route_revision']) == int(state['route_revision']),
+            f'冻结路线版本 (v{frozen["route_revision"]}) 与当前路线版本 (v{state["route_revision"]}) 不一致，禁止定稿',
+        )
         in_flight = [t for t in state.get('tests', []) if _effective_test_status(t) == 'in_flight']
         require(not in_flight, f'存在未完成或待和解的 in_flight 锁定测试 ({[t.get("test_id") for t in in_flight]})，不能定稿收口')
+
+        fin_exception = None
+        if cfg['test']['policy'] == 'locked':
+            freeze_id = frozen['freeze_id']
+            frozen_rev = int(frozen['route_revision'])
+            incomplete = []
+            for eid in frozen['entries']:
+                completed_match = [
+                    t for t in state.get('tests', [])
+                    if _test_matches_freeze(t, freeze_id, frozen_rev, eid)
+                    and _effective_test_status(t) == 'completed'
+                    and not t.get('error')
+                    and t.get('freeze_id') == freeze_id
+                ]
+                if not completed_match:
+                    incomplete.append(eid)
+            if incomplete:
+                reason_str = (allow_incomplete_test_reason or '').strip()
+                approver_str = (approved_by or '').strip()
+                require(
+                    bool(reason_str) and bool(approver_str),
+                    f'锁定测试集尚未全部完成，拒绝定稿（未完成条目: {", ".join(incomplete)}）；'
+                    f'如确需例外定稿，须同时提供非空的 --allow-incomplete-test-reason 与 --approved-by',
+                )
+                fin_exception = {
+                    'allow_incomplete_test_reason': reason_str,
+                    'approved_by': approver_str,
+                    'incomplete_entries': incomplete,
+                    'freeze_id': freeze_id,
+                    'recorded_at': timestamp(),
+                }
+
         proj_root = find_project_root(root, state.get('project_root'))
         plan_res = None
         if plan_file is not None:
             plan_res = archive_and_update_plan(root, proj_root, plan_file, state['route_revision'])
         state['status'] = 'finalized'
         state['finalized_at'] = timestamp()
+        state['finalization_exception'] = fin_exception
         save_state(root, state, 'study_finalized')
         sync_res = sync_project_index(
             root, proj_root, state, cfg,
@@ -1741,4 +2564,10 @@ def finalize_study(root: Path, plan_file: Path | None = None, mark_rework: bool 
             mark_rework=mark_rework,
         )
     rep = export_report(root)
-    return {'status': 'finalized', 'plan_sync': plan_res, 'project_sync': sync_res, 'report': rep}
+    return {
+        'status': 'finalized',
+        'finalization_exception': fin_exception,
+        'plan_sync': plan_res,
+        'project_sync': sync_res,
+        'report': rep,
+    }

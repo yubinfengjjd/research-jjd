@@ -1,4 +1,5 @@
-"""Managed process runner with Windows Job Object cleanup and POSIX fallback."""
+"""Managed process runner with Windows Job Object cleanup, POSIX process-group cleanup,
+and OS process creation identity tokens for anti-PID-reuse liveness verification."""
 from __future__ import annotations
 
 import ctypes
@@ -6,8 +7,10 @@ import math
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import time
+from typing import Callable
 
 if os.name == 'nt':
     from ctypes import wintypes
@@ -15,6 +18,12 @@ if os.name == 'nt':
     import msvcrt
 
     _kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+
+    class _FileTime(ctypes.Structure):
+        _fields_ = [
+            ('dwLowDateTime', wintypes.DWORD),
+            ('dwHighDateTime', wintypes.DWORD),
+        ]
 
     class _JobBasicLimits(ctypes.Structure):
         _fields_ = [
@@ -57,6 +66,22 @@ if os.name == 'nt':
     _kernel.TerminateJobObject.restype = wintypes.BOOL
     _kernel.ResumeThread.argtypes = [wintypes.HANDLE]
     _kernel.ResumeThread.restype = wintypes.DWORD
+    _kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel.OpenProcess.restype = wintypes.HANDLE
+    _kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    _kernel.GetProcessTimes.restype = wintypes.BOOL
+    _kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel.CloseHandle.restype = wintypes.BOOL
 
     def _checked(result):
         if not result:
@@ -84,6 +109,172 @@ if os.name == 'nt':
         return process, thread, pid
 
 
+def get_process_create_token(pid: int) -> str | None:
+    """Return a deterministic OS process creation token for anti-PID-reuse verification."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    if os.name == 'nt':
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = _kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = _FileTime()
+            exit_t = _FileTime()
+            kernel_t = _FileTime()
+            user_t = _FileTime()
+            if not _kernel.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return None
+            ft64 = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+            if ft64 <= 0:
+                return None
+            return f'win-ft:{ft64}'
+        finally:
+            _kernel.CloseHandle(handle)
+
+    proc_stat = Path(f'/proc/{pid}/stat')
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding='utf-8', errors='replace')
+            rparen = raw.rfind(')')
+            if rparen != -1:
+                fields = raw[rparen + 1:].split()
+                # Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
+                if len(fields) > 19 and fields[19].isdigit():
+                    return f'proc-stat:{fields[19]}'
+        except OSError:
+            pass
+    try:
+        r = subprocess.run(
+            ['ps', '-p', str(pid), '-o', 'lstart='],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return f'ps-lstart:{r.stdout.strip()}'
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _probe_raw_pid_state(pid: int) -> str:
+    """Return raw OS process state: 'alive', 'dead', or 'unknown' (without PID-reuse check)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return 'unknown'
+    if pid == os.getpid():
+        return 'alive'
+
+    if os.name == 'nt':
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        ERROR_INVALID_PARAMETER = 87
+        WAIT_OBJECT_0 = 0
+        WAIT_TIMEOUT = 0x00000102
+
+        has_sync = True
+        handle = _kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                return 'dead'
+            if err == ERROR_ACCESS_DENIED:
+                has_sync = False
+                handle = _kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if not handle:
+                    err2 = ctypes.get_last_error()
+                    if err2 == ERROR_ACCESS_DENIED:
+                        return 'alive'
+                    if err2 == ERROR_INVALID_PARAMETER:
+                        return 'dead'
+                    return 'unknown'
+            else:
+                return 'unknown'
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not _kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return 'unknown'
+            if exit_code.value != STILL_ACTIVE:
+                return 'dead'
+            if has_sync:
+                wait_res = _kernel.WaitForSingleObject(handle, 0)
+                if wait_res == WAIT_OBJECT_0:
+                    return 'dead'
+                if wait_res == WAIT_TIMEOUT:
+                    return 'alive'
+                return 'unknown'
+            return 'alive'
+        finally:
+            _kernel.CloseHandle(handle)
+
+    try:
+        os.kill(pid, 0)
+        return 'alive'
+    except ProcessLookupError:
+        return 'dead'
+    except PermissionError:
+        return 'alive'
+    except OSError:
+        return 'unknown'
+
+
+def check_process_liveness(pid, host: str | None = None,
+                           expected_create_token: str | None = None) -> dict:
+    """Verify process liveness with anti-PID-reuse creation token validation.
+
+    Returns dict: {'state': 'alive'|'dead'|'unknown', 'reason': str, 'live_create_token': str|None}.
+    """
+    if host and isinstance(host, str) and host.strip() and host.strip() != socket.gethostname():
+        return {
+            'state': 'unknown',
+            'reason': 'liveness_indeterminate:host_mismatch',
+            'live_create_token': None,
+        }
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return {
+            'state': 'unknown',
+            'reason': 'liveness_indeterminate:invalid_pid',
+            'live_create_token': None,
+        }
+
+    raw = _probe_raw_pid_state(pid)
+    if raw == 'dead':
+        return {'state': 'dead', 'reason': 'pid_not_found', 'live_create_token': None}
+    if raw != 'alive':
+        return {'state': 'unknown', 'reason': 'liveness_indeterminate:os_probe_failed', 'live_create_token': None}
+
+    live_token = get_process_create_token(pid)
+    if not expected_create_token:
+        return {
+            'state': 'unknown',
+            'reason': 'liveness_indeterminate:missing_recorded_create_token',
+            'live_create_token': live_token,
+        }
+    if live_token is None:
+        return {
+            'state': 'unknown',
+            'reason': 'liveness_indeterminate:cannot_query_live_create_token',
+            'live_create_token': None,
+        }
+    if live_token != expected_create_token:
+        return {
+            'state': 'dead',
+            'reason': 'pid_reused_create_token_mismatch',
+            'live_create_token': live_token,
+        }
+    return {
+        'state': 'alive',
+        'reason': 'in_flight_still_running',
+        'live_create_token': live_token,
+    }
+
+
 def _normalize_python_argv(argv: list[str]) -> list[str]:
     if argv and Path(argv[0]).stem.lower() in ('python', 'python3', 'pythonw') and len(argv) > 1 and argv[1] != '-X':
         return [argv[0], '-X', 'utf8', *argv[1:]]
@@ -93,7 +284,8 @@ def _normalize_python_argv(argv: list[str]) -> list[str]:
 class OwnedProcess:
     """Run one child process (and its descendants) with guaranteed cleanup on timeout/close."""
 
-    def __init__(self, argv: list[str], cwd: str, env: dict[str, str], log_path: str):
+    def __init__(self, argv: list[str], cwd: str, env: dict[str, str], log_path: str,
+                 on_spawn: Callable[[int, str | None], None] | None = None):
         if not argv or any(not isinstance(arg, str) or '\0' in arg for arg in argv):
             raise ValueError('argv must be a nonempty list of strings without NUL characters')
         self._argv = _normalize_python_argv(argv)
@@ -102,6 +294,7 @@ class OwnedProcess:
         self._job = None
         self._popen = None
         self._log_fh = None
+        self._create_token: str | None = None
 
         if os.name == 'nt':
             thread = None
@@ -113,6 +306,9 @@ class OwnedProcess:
                     self._job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
                 self._process, thread, self._pid = _start_suspended(self._argv, cwd, env, log_path)
                 _checked(_kernel.AssignProcessToJobObject(self._job, self._process))
+                self._create_token = get_process_create_token(self._pid)
+                if on_spawn is not None:
+                    on_spawn(self._pid, self._create_token)
                 if _kernel.ResumeThread(thread) == 0xFFFFFFFF:
                     raise ctypes.WinError(ctypes.get_last_error())
             except BaseException:
@@ -130,16 +326,31 @@ class OwnedProcess:
                     _winapi.CloseHandle(thread)
         else:
             self._log_fh = open(log_path, 'ab')
-            self._popen = subprocess.Popen(
-                self._argv, cwd=cwd, env=env,
-                stdin=subprocess.DEVNULL, stdout=self._log_fh, stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            self._pid = self._popen.pid
+            try:
+                self._popen = subprocess.Popen(
+                    self._argv, cwd=cwd, env=env,
+                    stdin=subprocess.DEVNULL, stdout=self._log_fh, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                self._pid = self._popen.pid
+                self._create_token = get_process_create_token(self._pid)
+                if on_spawn is not None:
+                    on_spawn(self._pid, self._create_token)
+            except BaseException:
+                if self._popen is not None and self._popen.poll() is None:
+                    self.terminate()
+                if self._log_fh is not None:
+                    self._log_fh.close()
+                    self._log_fh = None
+                raise
 
     @property
     def pid(self) -> int:
         return self._pid
+
+    @property
+    def create_token(self) -> str | None:
+        return self._create_token
 
     def poll(self) -> int | None:
         if self._returncode is not None:
@@ -156,11 +367,28 @@ class OwnedProcess:
         if os.name == 'nt':
             if self._job is not None:
                 _kernel.TerminateJobObject(self._job, 1)
+            if self.poll() is None and self._pid:
+                try:
+                    subprocess.run(
+                        ['taskkill', '/T', '/F', '/PID', str(self._pid)],
+                        capture_output=True, timeout=10,
+                        creationflags=0x08000000,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    if self._process is not None:
+                        try:
+                            _winapi.TerminateProcess(self._process, 1)
+                        except OSError:
+                            pass
         elif self._popen is not None and self._popen.poll() is None:
             try:
-                os.killpg(self._popen.pid, signal.SIGTERM)
+                pgid = os.getpgid(self._popen.pid)
+                os.killpg(pgid, signal.SIGTERM)
             except OSError:
-                self._popen.terminate()
+                try:
+                    os.killpg(self._popen.pid, signal.SIGTERM)
+                except OSError:
+                    self._popen.terminate()
 
     def wait(self, timeout: float | None = None) -> int:
         if self.poll() is not None:
@@ -204,9 +432,13 @@ class OwnedProcess:
                     self._popen.wait(timeout=5)
                 except Exception:
                     try:
-                        os.killpg(self._popen.pid, signal.SIGKILL)
+                        pgid = os.getpgid(self._popen.pid)
+                        os.killpg(pgid, signal.SIGKILL)
                     except OSError:
-                        self._popen.kill()
+                        try:
+                            os.killpg(self._popen.pid, signal.SIGKILL)
+                        except OSError:
+                            self._popen.kill()
             if self._log_fh is not None:
                 fh, self._log_fh = self._log_fh, None
                 fh.close()

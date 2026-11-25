@@ -11,19 +11,24 @@
 3. **代码与最终路线一致**：`00_plan/project-plan.md` 描述的最终方法、对比基线、消融设计与实际运行代码吻合；
 4. **基线公平性与指标真实性**：主方法与基线使用相同评价口径与充分训练，原始日志与 `result.json` 无异常篡改。
 
-核查通过后登记：
+核查前先用零写入命令读取实时身份快照，核查通过后绑定快照摘要登记：
 
 ```powershell
+& $PY -X utf8 $CTRL snapshot --root $STUDY
 & $PY -X utf8 $CTRL pretest-check --root $STUDY `
   --reviewer "independent-readonly-reviewer" `
   --verdict pass `
+  --expect-snapshot-digest "<snapshot_digest>" `
+  --qa-message-id "<qa_msg_id>" `
   --summary "已核对 split_hash、训练脚本无测试读取、代码与 v2 路线一致" `
   --checked-files "train.py,audit_split.py,evaluate_test.py"
 ```
 
-若核查返回 `block`，修复问题并在当前路线补跑受影响验证条目后重新执行 `pretest-check`。任何 `revise` 都会清空旧的 `pretest_check` 记录。
+- `snapshot` 严格只读零写入（不创建锁文件、临时文件或修改 `state.json`），返回 `snapshot_digest`、`code_sha256`、`config_sha256`、`split_hash`、`train_val_split_sha256`、`val_run_ids` 等摘要。
+- `pretest-check --verdict pass` 默认要求至少提供 `--expect-snapshot-digest`、或 `--expect-route-id` + `--expect-split-hash` + `--expect-val-run-ids`、或 `--verdict-token-file`（与实时快照在锁内比对，任何篡改立即拒绝；仅旧兼容测试可使用 `--legacy-unverified`）。
+- 若核查返回 `block`，CLI 以非零退出码 `1` 返回；修复问题并在当前路线补跑受影响验证条目后重新执行 `pretest-check`。任何 `revise` 都会清空旧的 `pretest_check` 记录。
 
-## 2. 冻结与锁定测试（`freeze` → `test`）
+## 2. 冻结与锁定测试（`freeze` → `test` → `finalize`）
 
 1. **作者确认冻结**：
    ```powershell
@@ -31,18 +36,24 @@
      --entries "baseline,proposed_v2,ablation_no_aux" `
      --statement "作者审阅 v1/v2 验证集报告，确认冻结 v2 路线并执行锁定测试"
    ```
-   冻结后，控制器拒绝任何进一步的 `run` 与 `revise`。
+   - 冻结后，控制器拒绝任何进一步的 `run` 与 `revise`。
+   - 若遇到历史版本遗留的缺 `freeze_id`/`snapshot` 冻结状态（`status` 显示 `legacy_frozen_missing_snapshot: true`），`test` 会按 fail-closed 原则阻断；仅当 `test_looks == 0` 且 `tests == []` 时，可在重新完成绑定 `pretest-check` 后通过 `freeze --rebind-legacy` 安全迁移。
 2. **执行锁定测试集评估**：
    ```powershell
    & $PY -X utf8 $CTRL test --root $STUDY --entry baseline
    & $PY -X utf8 $CTRL test --root $STUDY --entry proposed_v2
    ```
-   - 控制器在 `pretest-check`、`freeze`、`test` 三阶段均会实时计算并比对执行身份快照（`code_dir` 内容树与 Git 状态、`config.json` 规范 SHA-256、磁盘实时重算的 `split_hash`、活动路线版本及冻结条目/运行产物摘要）；任意字段漂移都会立即阻断，且在 `test` 阶段零次拉起测试命令；
-   - `test` 在状态互斥锁内先持久化 `in_flight` 占位记录再拉起子进程，严防同一冻结条目的并发/重复测试；若进程异常中断遗留 `in_flight` 记录，后续 `test` 会保持阻断，需通过 `reconcile-test` 显式和解：
+   - 控制器在 `pretest-check`、`freeze`、`test` 三阶段均递归哈希全部代码/脚本树、所有嵌套验证产物目录 `runs/<run_id>/**`、解析后的符号链接真实目标字节、`config.json` 与实时 `split_hash`（损坏符号链接、循环链接与相对 `..` 逃逸一律 fail-closed 拒绝），并在启动子进程的同一把 `locked(root)` 临界区内完成校验，消除检查到启动的窗口期；任意漂移均零次拉起测试命令；
+   - `test` 严格区分 `phase="pre_spawn"`（`spawned=False`）与 `phase="spawned"`（`spawned=True`）：一旦启动子进程或 `test_dir` 产生任何子目录/非空日志/输出/`remote_execution.json`，该冻结条目的锁定测试配额即永久消费（`quota_consumed=True`），即使子进程非零退出（`status="failed"`）、超时（`status="timed_out"`）或仅在 `test.log` 泄漏指标而未写 `result.json`，均禁止重跑，且 `controller.py` 以退出码 `1` 返回；
+   - 若进程异常中断遗留 `in_flight` 记录，后续 `test` 保持阻断，需显式执行 `reconcile-test`：
      ```powershell
      & $PY -X utf8 $CTRL reconcile-test --root $STUDY --entry proposed_v2 --reason "确认中断进程已终止"
      ```
-     和解严格遵循 fail-closed 原则：进程仍存活或存活状态不可确认时拒绝和解；若已产生任意测试输出/预测/指标文件（或测试目录缺失），记录转入 `reconciled_consumed` 并永久禁止静默重跑；仅当确认进程已终止且零测试输出落盘时，才归档为 `reconciled_aborted` 以允许显式重跑；
+     和解基于 OS 进程创建标识（Windows `GetProcessTimes` / POSIX `starttime`）识别真实存活 vs PID 复用，并核查 `remote_execution.json`（远端仍为 `running`/`unknown` 时须提供 `--confirm-remote-terminated --remote-terminal-receipt <json>`）；仅当可证明 `spawned=False`、无远端句柄且 `test_dir` 零子文件/零子目录/零非空日志时才归档为 `reconciled_aborted`（允许重跑），其余全部标记为 `reconciled_consumed`（永久消费配额）；
+   - 远端 Colab/Drive 执行可使用 `scripts/colab_bridge.py`：探索期（`--split val`）剥离 `test` 分集并校验 `train_val_split_sha256`，测试期（`--split test`）校验完整 `split_hash`，落地 `remote_execution.json`，并在导入产物时强制执行 `<2.0 MB` `.partXX` 分片重组、`<=2.9 MB` 单文件上限、SHA-256 校验与 PHI 敏感列拦截；
    - 控制器依次对每个冻结条目的各 seed 运行目录调用 `test.command`；
    - 若测试脚本生成 `cases.jsonl`，自动校验其 `case_id` 集合与 `audit` 登记的 `test` 分组完全一致；
    - 每次调用累加 `test_looks`，测试成绩仅写入 `tests/` 与 `report.md`，绝不回流用于继续搜索。若测试表现低于预期，如实报告并记录原因。
+3. **定稿收口（`finalize`）**：
+   - 在 `test.policy == "locked"` 下，`finalize` 默认要求全部冻结条目均已完成与当前 `freeze_id` 绑定的 `completed` 锁定测试（否则须同时提供非空 `--allow-incomplete-test-reason` 与 `--approved-by` 并原文留痕）；
+   - 一旦进入 `finalized` 状态，`run`、`test`、`freeze`、`pretest-check`、`revise` 与再次 `finalize` 均在锁内直接拒绝且零次拉起子进程。

@@ -42,6 +42,7 @@ def check(root) -> dict:
 
     required_scripts = [
         'controller.py',
+        'colab_bridge.py',
         'check_package.py',
         'medexp/__init__.py',
         'medexp/common.py',

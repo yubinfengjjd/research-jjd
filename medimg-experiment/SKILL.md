@@ -41,9 +41,10 @@ description: Use when running a local medical-imaging AI experiment that co-evol
      ```
    - 达到预期目标、耗尽 `max_routes` / `max_training_seconds` 或到达 `deadline_utc` 时，调用 `export` 生成 [report.md](references/plan-sync.md) 并向作者总汇报各路线验证结果，**停下来等待作者选定最终路线**。
 4. **独立测试前核查 → 冻结 → 锁定测试 → 定稿收口**：
-   - 作者选定最终路线后，启动一次独立只读核查（详见 [verification-and-testing.md](references/verification-and-testing.md)），核验无测试泄漏、划分一致、代码与计划书声明相符，登记 `pretest-check`；
-   - 执行 `freeze` 锁定最终条目，再逐条目运行 `test`（仅报告）；
-   - 最后执行 `finalize`，将 `00_plan/project-plan.md` 收口为**唯一干净的最终定稿路线**，同步 `01_analysis/README.md` 与 `PROJECT.md`，交给 `medfig-plan` / `medpaper-pipeline` 进入出图与写作阶段。
+   - 作者选定最终路线后，先运行零写入的 `snapshot` 获取执行身份摘要，再由独立只读核查者核验并登记绑定快照的 `pretest-check`（详见 [verification-and-testing.md](references/verification-and-testing.md)）；
+   - 执行 `freeze` 锁定最终条目（旧版缺快照的冻结状态在 `test_looks==0` 且 `tests==[]` 时可通过 `freeze --rebind-legacy` 安全迁移），再逐条目运行 `test`（仅报告，启动子进程后即永久消费配额；中断记录需显式 `reconcile-test`）；
+   - 如需在 Colab/Drive 远端执行，可接入内置桥接脚本 `scripts/colab_bridge.py`（探索期剥离 `test` 分集并校验 `train_val_split_sha256`，导入产物时执行 `<2 MB` 分片重组、`<=2.9 MB` 上限、SHA-256 与 PHI 敏感列拦截）；
+   - 全部冻结条目完成锁定测试后执行 `finalize`（未测完需显式审批例外参数；定稿后禁止一切新训练与测试），将 `00_plan/project-plan.md` 收口为**唯一干净的最终定稿路线**，同步 `01_analysis/README.md` 与 `PROJECT.md`。
 
 ## 重要边界
 

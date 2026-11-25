@@ -1,6 +1,7 @@
 """Comprehensive regression tests for lightweight medimg-experiment (v3)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = SKILL_ROOT / 'scripts'
@@ -19,8 +21,10 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_package
+import colab_bridge
 from medexp import study
 from medexp.common import GateError, load_state, read_json, write_json
+from medexp.process import get_process_create_token
 
 
 def _make_config(project_root: Path, code_dir: Path, data_dir: Path, plan_path: Path,
@@ -229,10 +233,13 @@ class TestMedimgExperimentV3(unittest.TestCase):
         with self.assertRaises(GateError):
             study.freeze(self.study_root, ['baseline', 'proposed_v2'], 'author approves')
 
-        # Pass verdict allows freeze
+        # Pass verdict (bound to live snapshot) allows freeze
+        snap_v2 = study.snapshot(self.study_root)
         study.pretest_check(self.study_root, 'independent-reviewer', 'pass',
                             'verified no test leak, split_hash matches, code aligns with v2',
-                            ['train.py', 'audit_split.py', 'evaluate_test.py'])
+                            ['train.py', 'audit_split.py', 'evaluate_test.py'],
+                            expect_snapshot_digest=snap_v2['snapshot_digest'],
+                            qa_message_id='qa-v2-001')
         frz = study.freeze(self.study_root, ['baseline', 'proposed_v2', 'ablation_no_aux'],
                            '作者审阅报告后选定 v2 为最终路线')
         self.assertEqual(frz['route_revision'], 2)
@@ -243,11 +250,13 @@ class TestMedimgExperimentV3(unittest.TestCase):
         with self.assertRaises(GateError):
             study.revise_route(self.study_root, summary='should fail after freeze')
 
-        # Run locked test for frozen entries
+        # Run locked test for ALL frozen entries before finalization
         t_base = study.run_test(self.study_root, 'baseline')
         t_prop = study.run_test(self.study_root, 'proposed_v2')
+        t_abla = study.run_test(self.study_root, 'ablation_no_aux')
         self.assertIsNone(t_base['error'])
         self.assertIsNone(t_prop['error'])
+        self.assertIsNone(t_abla['error'])
         self.assertGreater(t_prop['summary']['mean'], t_base['summary']['mean'])
 
         # Duplicate test on same entry blocked
@@ -272,7 +281,7 @@ class TestMedimgExperimentV3(unittest.TestCase):
         self.assertIn('proposed_v2', rep_md)
         self.assertIn('锁定测试集结果', rep_md)
         rep_json = read_json(Path(fin['report']['report_json']))
-        self.assertEqual(rep_json['test_looks'], 2)
+        self.assertEqual(rep_json['test_looks'], 3)
 
     def test_max_routes_ceiling_and_cli_smoke(self):
         cfg_path = self.tmp / 'cfg_limit.json'
@@ -432,10 +441,13 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         study.run_entry(self.study_root, 'proposed_v1', 0, phase='formal')
 
         if do_pretest:
+            snap = study.snapshot(self.study_root)
             study.pretest_check(
                 self.study_root, 'independent-reviewer', 'pass',
                 'verified splits, code, and configs',
                 ['train.py', 'audit_split.py', 'evaluate_test.py'],
+                expect_snapshot_digest=snap['snapshot_digest'],
+                qa_message_id='qa-bootstrap-001',
             )
         if do_freeze:
             study.freeze(self.study_root, ['baseline', 'proposed_v1'], 'author freezes v1')
@@ -492,7 +504,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         out2, err2 = p2.communicate(timeout=30)
 
         codes = sorted([p1.returncode, p2.returncode])
-        self.assertEqual(codes, [0, 2], f'Expected one 0 and one 2; p1=({p1.returncode},{out1},{err1}) p2=({p2.returncode},{out2},{err2})')
+        self.assertEqual(codes, [0, 1], f'Expected one 0 and one 1; p1=({p1.returncode},{out1},{err1}) p2=({p2.returncode},{out2},{err2})')
         loser_out = out1 if p1.returncode != 0 else out2
         self.assertTrue(
             ('in_flight' in loser_out) or ('已完成锁定测试' in loser_out),
@@ -509,7 +521,10 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def _inject_in_flight_record(self, entry_id: str, pid: int, *, host: str | None = None,
-                                 create_dir: bool = True, landed_file: str | None = None) -> tuple[str, Path]:
+                                 create_dir: bool = True, create_run_subdirs: bool = True,
+                                 landed_file: str | None = None, spawned: bool | None = True,
+                                 proc_create_token: str | None = None,
+                                 phase: str = 'spawned') -> tuple[str, Path]:
         st = load_state(self.study_root)
         frozen = st['frozen']
         run_ids = frozen['run_ids_by_entry'][entry_id]
@@ -517,9 +532,11 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         test_dir = self.study_root / 'tests' / test_id
         if create_dir:
             test_dir.mkdir(parents=True, exist_ok=True)
-            for rid in run_ids:
-                (test_dir / rid).mkdir(parents=True, exist_ok=True)
+            if create_run_subdirs:
+                for rid in run_ids:
+                    (test_dir / rid).mkdir(parents=True, exist_ok=True)
             if landed_file:
+                (test_dir / run_ids[0]).mkdir(parents=True, exist_ok=True)
                 target = test_dir / run_ids[0] / landed_file
                 target.write_text('{"metrics": {"bacc": 0.91}}\n', encoding='utf-8')
         rec = {
@@ -530,9 +547,17 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             'route_revision': frozen['route_revision'],
             'look_number': st.get('test_looks', 0) + 1,
             'status': 'in_flight',
+            'phase': phase,
+            'spawned': spawned,
+            'quota_consumed': bool(spawned),
             'pid': pid,
+            'proc_create_token': proc_create_token,
+            'child_pid': None,
+            'child_proc_create_token': None,
             'host': host,
+            'remote_run_id': None,
             'started_at': '2026-01-01T00:00:00+00:00',
+            'spawned_at': '2026-01-01T00:00:01+00:00' if spawned else None,
             'finished_at': None,
             'time': '2026-01-01T00:00:00+00:00',
             'rationale': 'simulated crash',
@@ -561,7 +586,9 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
-            test_id, _ = self._inject_in_flight_record('baseline', sleeper.pid)
+            tok = get_process_create_token(sleeper.pid)
+            self.assertIsNotNone(tok)
+            test_id, _ = self._inject_in_flight_record('baseline', sleeper.pid, proc_create_token=tok)
 
             st_info = study.status(self.study_root)
             self.assertEqual(len(st_info['in_flight_tests']), 1)
@@ -643,13 +670,14 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             study.run_test(self.study_root, 'baseline')
         self.assertEqual(self._exec_count(), 0)
 
-    def test_in_flight_dead_zero_outputs_reconciles_and_allows_explicit_rerun(self):
+    def test_in_flight_dead_pre_spawn_zero_outputs_reconciles_and_allows_explicit_rerun(self):
         self._bootstrap_study()
         dead = _dead_pid()
-        test_id, test_dir = self._inject_in_flight_record('baseline', dead, create_dir=True, landed_file=None)
-        # Presence of test.log alone (no metrics/predictions) still counts as zero landed test outputs.
-        run_id = load_state(self.study_root)['frozen']['run_ids_by_entry']['baseline'][0]
-        (test_dir / run_id / 'test.log').write_text('Traceback: crashed before inference\n', encoding='utf-8')
+        # Provable pre-spawn abort: spawned=False, phase='pre_spawn', zero subdirs/logs/outputs/remote handles.
+        test_id, _ = self._inject_in_flight_record(
+            'baseline', dead, create_dir=True, create_run_subdirs=False,
+            landed_file=None, spawned=False, phase='pre_spawn',
+        )
 
         # Blocked before explicit reconciliation
         with self.assertRaises(GateError):
@@ -660,12 +688,13 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         ctrl = SCRIPTS_DIR / 'controller.py'
         r = subprocess.run(
             [sys.executable, '-X', 'utf8', str(ctrl), 'reconcile-test',
-             '--root', str(self.study_root), '--test-id', test_id, '--reason', 'OOM kill before output'],
+             '--root', str(self.study_root), '--test-id', test_id, '--reason', 'crash before spawn'],
             capture_output=True, text=True, encoding='utf-8',
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         payload = json.loads(r.stdout)
         self.assertTrue(payload['allows_rerun'])
+        self.assertFalse(payload['quota_consumed'])
         self.assertEqual(payload['test_record']['status'], 'reconciled_aborted')
         self.assertTrue(Path(payload['audit_path']).is_file())
 
@@ -864,6 +893,771 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         self.assertEqual(self._exec_count(), 2)
         fin = study.finalize_study(self.study_root)
         self.assertEqual(fin['status'], 'finalized')
+
+    # ------------------------------------------------------------------
+    # Round 2 Mandatory Synthetic Tests (3 BLOCKERs + 4 MAJORs)
+    # ------------------------------------------------------------------
+
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess:
+        ctrl = SCRIPTS_DIR / 'controller.py'
+        return subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(ctrl), *args],
+            capture_output=True, text=True, encoding='utf-8',
+        )
+
+    def test_blocker1_post_spawn_log_leak_exit9_consumes_quota_and_exits_nonzero(self):
+        """[BLOCKER 1 + BLOCKER 3] Evaluator prints test metrics to test.log and exits 9 without
+        result.json -> CLI exits non-zero (1), quota_consumed=True, 2nd call rejected (launches==1)."""
+        (self.code / 'evaluate_test.py').write_text(
+            'import argparse, os, sys\n'
+            'from pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--run-dir", required=True)\n'
+            'p.add_argument("--output", required=True)\n'
+            'p.add_argument("--counter-file", required=True)\n'
+            'p.add_argument("--sleep-seconds", type=float, default=0.0)\n'
+            'args = p.parse_args()\n'
+            'with Path(args.counter_file).open("a", encoding="utf-8") as cf:\n'
+            '    cf.write(f"{os.getpid()}\\n")\n'
+            '    cf.flush()\n'
+            'print("LEAKED_TEST_METRIC bacc=0.9421 macro_f1=0.9310", flush=True)\n'
+            'sys.exit(9)\n',
+            encoding='utf-8',
+        )
+        self._bootstrap_study(do_pretest=True, do_freeze=True)
+
+        # First CLI test call: child prints metrics to test.log and exits 9 without result.json
+        r1 = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r1.returncode, 1, f'Expected non-zero exit 1 on failed test: {r1.stdout}\n{r1.stderr}')
+        rec1 = json.loads(r1.stdout)
+        self.assertEqual(rec1['status'], 'failed')
+        self.assertTrue(rec1['spawned'])
+        self.assertTrue(rec1['quota_consumed'])
+        self.assertEqual(self._exec_count(), 1)
+
+        # Second CLI test call MUST be rejected inside locked(root) with 0 additional child launches!
+        r2 = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r2.returncode, 1, f'Expected rejection exit 1: {r2.stdout}')
+        err2 = json.loads(r2.stdout)
+        self.assertFalse(err2['ok'])
+        self.assertEqual(self._exec_count(), 1, 'Total child launches must remain strictly 1')
+        st = load_state(self.study_root)
+        self.assertEqual(st['test_looks'], 1)
+
+    def test_blocker1_post_spawn_interrupted_in_flight_reconciles_consumed_no_retry(self):
+        """[BLOCKER 1] Post-spawn interrupted in_flight (spawned=True or non-empty test.log or
+        missing spawned flag) reconciles to reconciled_consumed and permanently blocks retries."""
+        self._bootstrap_study()
+        dead = _dead_pid()
+        test_id, test_dir = self._inject_in_flight_record(
+            'baseline', dead, create_dir=True, create_run_subdirs=True,
+            landed_file=None, spawned=True, phase='spawned',
+        )
+        run_id = load_state(self.study_root)['frozen']['run_ids_by_entry']['baseline'][0]
+        (test_dir / run_id / 'test.log').write_text('LEAKED bacc=0.91\n', encoding='utf-8')
+
+        r = self._run_cli('reconcile-test', '--root', str(self.study_root), '--test-id', test_id)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload['test_record']['status'], 'reconciled_consumed')
+        self.assertTrue(payload['quota_consumed'])
+        self.assertFalse(payload['allows_rerun'])
+
+        # Retry MUST be rejected with 0 child launches
+        r2 = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r2.returncode, 1)
+        self.assertEqual(self._exec_count(), 0)
+
+        # Missing/indeterminate spawned flag on proposed_v1 also reconciles to reconciled_consumed
+        test_id2, _ = self._inject_in_flight_record(
+            'proposed_v1', dead, create_dir=True, create_run_subdirs=False,
+            landed_file=None, spawned=None, phase='unknown',
+        )
+        res2 = study.reconcile_test(self.study_root, test_id=test_id2)
+        self.assertEqual(res2['test_record']['status'], 'reconciled_consumed')
+        self.assertTrue(res2['quota_consumed'])
+        self.assertFalse(res2['allows_rerun'])
+
+    def test_blocker2_nested_run_file_and_symlink_target_bytes_tamper_rejected(self):
+        """[BLOCKER 2] Mutating nested runs/<val_run>/nested/model.json OR symlinked file/dir
+        target bytes after freeze MUST reject test with 0 child launches; broken symlinks & cycles fail closed."""
+        self._bootstrap_study(do_pretest=False, do_freeze=False)
+        run_id = load_state(self.study_root)['valid_entries']['baseline']['run_ids'][0]
+        nested_dir = self.study_root / 'runs' / run_id / 'nested'
+        nested_dir.mkdir(parents=True, exist_ok=True)
+        nested_model = nested_dir / 'model.json'
+        nested_model.write_text('{"weights": "v1_clean"}\n', encoding='utf-8')
+
+        snap = study.snapshot(self.study_root)
+        study.pretest_check(
+            self.study_root, 'independent-reviewer', 'pass', 'checked nested artifacts',
+            expect_snapshot_digest=snap['snapshot_digest'],
+        )
+        study.freeze(self.study_root, ['baseline', 'proposed_v1'], 'freeze with nested model')
+
+        # Mutate nested/model.json after freeze -> controller.py test MUST fail with 0 child launches!
+        nested_model.write_text('{"weights": "v1_TAMPERED"}\n', encoding='utf-8')
+        r = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('checkpoints', r.stdout)
+        self.assertEqual(self._exec_count(), 0)
+
+        # Restore nested model, verify real or mocked symlink target bytes, broken symlink, and cycle fail-closed
+        nested_model.write_text('{"weights": "v1_clean"}\n', encoding='utf-8')
+
+        # Test symlink target bytes hashing + broken symlink + cycle detection
+        ext_dir = self.tmp / 'external_targets'
+        ext_dir.mkdir()
+        ext_file = ext_dir / 'ext_weights.bin'
+        ext_file.write_bytes(b'ORIGINAL_BYTES_V1')
+        ext_sub = ext_dir / 'ext_pkg'
+        ext_sub.mkdir()
+        (ext_sub / 'helper.py').write_text('VAL = 1\n', encoding='utf-8')
+
+        # Attempt real os.symlink first; if Windows lacks privilege, exercise _hash_tree_entries with real
+        # target files + deterministic link hooks so BOTH file & dir symlinks, broken links, and cycles are proven!
+        sym_dir = self.tmp / 'sym_root'
+        sym_dir.mkdir()
+        real_symlink_ok = False
+        try:
+            os.symlink(ext_file, sym_dir / 'link_file.bin')
+            os.symlink(ext_sub, sym_dir / 'link_dir')
+            real_symlink_ok = True
+        except OSError:
+            real_symlink_ok = False
+
+        if real_symlink_ok:
+            h1 = study._hash_tree_entries(sym_dir, label='sym_test')
+            ext_file.write_bytes(b'MUTATED_BYTES_V2')
+            h2 = study._hash_tree_entries(sym_dir, label='sym_test')
+            self.assertNotEqual(h1, h2, 'File symlink target bytes mutation must change hash')
+            (ext_sub / 'helper.py').write_text('VAL = 2\n', encoding='utf-8')
+            h3 = study._hash_tree_entries(sym_dir, label='sym_test')
+            self.assertNotEqual(h2, h3, 'Dir symlink target bytes mutation must change hash')
+            # Broken symlink must fail closed
+            os.symlink(ext_dir / 'does_not_exist.bin', sym_dir / 'broken_link')
+            with self.assertRaises(GateError):
+                study._hash_tree_entries(sym_dir, label='sym_test')
+            (sym_dir / 'broken_link').unlink()
+            # Cycle symlink must fail closed
+            os.symlink(sym_dir, sym_dir / 'cycle_link')
+            with self.assertRaises(GateError):
+                study._hash_tree_entries(sym_dir, label='sym_test')
+        else:
+            # Unprivileged Windows: verify symlink target-byte hashing, dir recursion, broken link, & cycle
+            link_f = sym_dir / 'link_file.bin'
+            link_f.write_text('placeholder', encoding='utf-8')
+            link_d = sym_dir / 'link_dir'
+            link_d.mkdir()
+            link_map = {
+                link_f.resolve(): (str(ext_file), ext_file, True),
+                link_d.resolve(): (str(ext_sub), ext_sub, True),
+            }
+            orig_safe = study.safe_path
+
+            def fake_is_link(p: Path) -> bool:
+                return p.resolve() in link_map
+
+            def fake_readlink(p) -> str:
+                return link_map[Path(p).resolve()][0]
+
+            def fake_safe_path(p) -> Path:
+                pr = Path(p).resolve()
+                if pr in link_map:
+                    return orig_safe(link_map[pr][1])
+                return orig_safe(p)
+
+            with mock.patch.object(study, '_is_link', side_effect=fake_is_link), \
+                 mock.patch('os.readlink', side_effect=fake_readlink), \
+                 mock.patch.object(study, 'safe_path', side_effect=fake_safe_path):
+                h1 = study._hash_tree_entries(sym_dir, label='sym_test')
+                ext_file.write_bytes(b'MUTATED_BYTES_V2')
+                h2 = study._hash_tree_entries(sym_dir, label='sym_test')
+                self.assertNotEqual(h1, h2, 'File symlink target bytes mutation must change hash')
+                (ext_sub / 'helper.py').write_text('VAL = 999\n', encoding='utf-8')
+                h3 = study._hash_tree_entries(sym_dir, label='sym_test')
+                self.assertNotEqual(h2, h3, 'Dir symlink target bytes mutation must change hash')
+
+                # Symlink cycle must fail closed
+                link_map[link_d.resolve()] = (str(sym_dir), sym_dir, True)
+                with self.assertRaises(GateError) as ctx_cyc:
+                    study._hash_tree_entries(sym_dir, label='sym_test')
+                self.assertIn('循环', str(ctx_cyc.exception))
+
+            # Broken symlink must fail closed
+            broken_p = sym_dir / 'broken.bin'
+            broken_p.write_text('x', encoding='utf-8')
+            orig_exists = Path.exists
+
+            def fake_exists(self_p: Path) -> bool:
+                if self_p.name == 'broken.bin':
+                    return False
+                return orig_exists(self_p)
+
+            with mock.patch.object(study, '_is_link', side_effect=lambda p: p.name == 'broken.bin'), \
+                 mock.patch('os.readlink', return_value='/nonexistent/target'), \
+                 mock.patch.object(Path, 'exists', fake_exists):
+                with self.assertRaises(GateError) as ctx_brk:
+                    study._hash_tree_entries(sym_dir, label='sym_test')
+                self.assertIn('损坏', str(ctx_brk.exception))
+
+        # Relative '..' escape in record.json artifacts must fail closed
+        rec_p = self.study_root / 'runs' / run_id / 'record.json'
+        orig_rec = read_json(rec_p)
+        bad_rec = dict(orig_rec)
+        bad_rec['artifacts'] = ['../../outside.json']
+        write_json(rec_p, bad_rec)
+        with self.assertRaises(GateError) as ctx_esc:
+            study.run_test(self.study_root, 'baseline')
+        self.assertIn('越界', str(ctx_esc.exception))
+        self.assertEqual(self._exec_count(), 0)
+        write_json(rec_p, orig_rec)
+
+    def test_blocker3_finalize_requires_completed_tests_and_finalized_blocks_all_actions(self):
+        """[BLOCKER 3] finalize rejects 0 tests / partial entries / incomplete exception flags;
+        accepts both --allow-incomplete-test-reason & --approved-by; finalized blocks test/run/freeze/pretest/revise."""
+        self._bootstrap_study(do_pretest=True, do_freeze=True)
+
+        # 1. Finalize with 0 locked tests -> rejected (exit 1)
+        r0 = self._run_cli('finalize', '--root', str(self.study_root))
+        self.assertEqual(r0.returncode, 1)
+        self.assertIn('未完成', r0.stdout)
+
+        # 2. Run test on only 1 of 2 frozen entries -> partial finalize rejected
+        t1 = study.run_test(self.study_root, 'baseline')
+        self.assertEqual(t1['status'], 'completed')
+        self.assertEqual(self._exec_count(), 1)
+        r_part = self._run_cli('finalize', '--root', str(self.study_root))
+        self.assertEqual(r_part.returncode, 1)
+        self.assertIn('proposed_v1', r_part.stdout)
+
+        # 3. Missing --approved-by still rejected
+        r_missing_appr = self._run_cli(
+            'finalize', '--root', str(self.study_root),
+            '--allow-incomplete-test-reason', 'ablation deferred',
+        )
+        self.assertEqual(r_missing_appr.returncode, 1)
+
+        # 4. Both --allow-incomplete-test-reason AND --approved-by succeed and record verbatim
+        r_exc = self._run_cli(
+            'finalize', '--root', str(self.study_root),
+            '--allow-incomplete-test-reason', 'proposed_v1 waived by PI due to budget cap',
+            '--approved-by', 'Dr. Alice PI',
+        )
+        self.assertEqual(r_exc.returncode, 0, r_exc.stdout + r_exc.stderr)
+        fin_doc = json.loads(r_exc.stdout)
+        self.assertEqual(fin_doc['status'], 'finalized')
+        self.assertEqual(fin_doc['finalization_exception']['approved_by'], 'Dr. Alice PI')
+        self.assertIn('budget cap', fin_doc['finalization_exception']['allow_incomplete_test_reason'])
+        rep_md = Path(fin_doc['report']['report_md']).read_text(encoding='utf-8')
+        self.assertIn('Dr. Alice PI', rep_md)
+
+        # 5. After finalized, ALL mutating/eval commands rejected with 0 additional child launches!
+        for cli_args in (
+            ('test', '--root', str(self.study_root), '--entry', 'proposed_v1'),
+            ('run', '--root', str(self.study_root), '--entry', 'baseline', '--seed', '0'),
+            ('freeze', '--root', str(self.study_root), '--entries', 'baseline', '--statement', 'again'),
+            ('pretest-check', '--root', str(self.study_root), '--reviewer', 'r', '--verdict', 'pass',
+             '--summary', 'again', '--legacy-unverified'),
+            ('revise', '--root', str(self.study_root), '--summary', 'revise after finalized'),
+            ('finalize', '--root', str(self.study_root)),
+        ):
+            rr = self._run_cli(*cli_args)
+            self.assertEqual(rr.returncode, 1, f'Expected exit 1 after finalized for {cli_args}: {rr.stdout}')
+            self.assertIn('finalized', rr.stdout)
+        self.assertEqual(self._exec_count(), 1, 'No new test subprocesses may launch after finalized')
+
+    def test_major1_readonly_snapshot_zero_writes_and_bound_pretest_check(self):
+        """[MAJOR 1] controller.py snapshot writes ZERO files (no lock/temp/state mutation), and
+        pretest-check enforces atomic expected-identity binding rejecting mid-flight mutations."""
+        self._bootstrap_study(do_pretest=False, do_freeze=False)
+        run_id = load_state(self.study_root)['valid_entries']['baseline']['run_ids'][0]
+        nested_model = self.study_root / 'runs' / run_id / 'nested' / 'model.json'
+        nested_model.parent.mkdir(parents=True, exist_ok=True)
+        nested_model.write_text('{"k": 1}\n', encoding='utf-8')
+
+        # Remove .control.lock to prove snapshot does NOT recreate it!
+        lock_file = self.study_root / '.control.lock'
+        if lock_file.exists():
+            lock_file.unlink()
+
+        def _dir_fingerprint(base: Path) -> dict[str, tuple[int, str]]:
+            out = {}
+            for p in sorted(base.rglob('*')):
+                if p.is_file():
+                    rel = p.relative_to(base).as_posix()
+                    out[rel] = (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+            return out
+
+        before = _dir_fingerprint(self.project)
+        r_snap = self._run_cli('snapshot', '--project-root', str(self.project))
+        self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
+        after = _dir_fingerprint(self.project)
+        self.assertEqual(before, after, 'snapshot MUST perform ZERO file writes/mutations')
+        self.assertFalse(lock_file.exists(), 'snapshot MUST NOT create .control.lock')
+
+        snap = json.loads(r_snap.stdout)
+        for key in ('study_id', 'route_id', 'route_revision', 'snapshot_digest',
+                    'code_sha256', 'config_sha256', 'split_hash', 'train_val_split_sha256', 'val_run_ids'):
+            self.assertIn(key, snap)
+
+        # Unbound pretest-check --verdict pass without --legacy-unverified MUST be rejected
+        r_unbound = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-codex', '--verdict', 'pass', '--summary', 'missing expect flags',
+        )
+        self.assertEqual(r_unbound.returncode, 1)
+
+        # Mutate code / nested model / config / split between snapshot & pretest-check -> each rejected!
+        orig_eval = (self.code / 'evaluate_test.py').read_text(encoding='utf-8')
+        (self.code / 'evaluate_test.py').write_text(orig_eval + '\n# drift\n', encoding='utf-8')
+        r_d1 = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-codex', '--verdict', 'pass', '--summary', 'check',
+            '--expect-snapshot-digest', snap['snapshot_digest'],
+        )
+        self.assertEqual(r_d1.returncode, 1)
+        (self.code / 'evaluate_test.py').write_text(orig_eval, encoding='utf-8')
+
+        nested_model.write_text('{"k": 999}\n', encoding='utf-8')
+        r_d2 = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-codex', '--verdict', 'pass', '--summary', 'check',
+            '--expect-snapshot-digest', snap['snapshot_digest'],
+        )
+        self.assertEqual(r_d2.returncode, 1)
+        nested_model.write_text('{"k": 1}\n', encoding='utf-8')
+
+        orig_cfg = read_json(self.study_root / 'config.json')
+        bad_cfg = dict(orig_cfg, hypothesis='mutated hypothesis')
+        write_json(self.study_root / 'config.json', bad_cfg)
+        r_d3 = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-codex', '--verdict', 'pass', '--summary', 'check',
+            '--expect-snapshot-digest', snap['snapshot_digest'],
+        )
+        self.assertEqual(r_d3.returncode, 1)
+        write_json(self.study_root / 'config.json', orig_cfg)
+
+        orig_splits = read_json(self.split_file)
+        bad_splits = json.loads(json.dumps(orig_splits))
+        p1 = bad_splits['splits']['val']['group_ids'].pop()
+        p2 = bad_splits['splits']['test']['group_ids'].pop()
+        bad_splits['splits']['val']['group_ids'].append(p2)
+        bad_splits['splits']['test']['group_ids'].append(p1)
+        write_json(self.split_file, bad_splits)
+        r_d4 = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-codex', '--verdict', 'pass', '--summary', 'check',
+            '--expect-snapshot-digest', snap['snapshot_digest'],
+        )
+        self.assertEqual(r_d4.returncode, 1)
+        write_json(self.split_file, orig_splits)
+
+        # Token file conflict with CLI flag MUST fail
+        tok_path = self.tmp / 'verdict_token.json'
+        write_json(tok_path, {
+            'snapshot_digest': snap['snapshot_digest'],
+            'route_id': snap['route_id'],
+            'qa_message_id': 'msg-qa-999',
+        })
+        r_conflict = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-codex', '--verdict', 'pass', '--summary', 'conflict',
+            '--verdict-token-file', str(tok_path),
+            '--expect-route-id', 'v99',
+        )
+        self.assertEqual(r_conflict.returncode, 1)
+
+        # Matching bound pretest-check succeeds and persists qa_message_id + verified_expected
+        r_ok = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-codex', '--verdict', 'pass', '--summary', 'all clean',
+            '--verdict-token-file', str(tok_path),
+            '--expect-code-sha256', snap['code_sha256'],
+            '--expect-config-sha256', snap['config_sha256'],
+            '--expect-split-hash', snap['split_hash'],
+            '--expect-val-run-ids', ','.join(snap['val_run_ids']),
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        rec = json.loads(r_ok.stdout)
+        self.assertEqual(rec['qa_message_id'], 'msg-qa-999')
+        self.assertEqual(rec['verified_expected']['snapshot_digest'], snap['snapshot_digest'])
+        st = load_state(self.study_root)
+        self.assertEqual(len(st['pretest_checks']), 1)
+
+    def test_major2_legacy_frozen_state_diagnostics_and_rebind_legacy(self):
+        """[MAJOR 2] Legacy frozen state without freeze_id/snapshot surfaces diagnostic, blocks test
+        with 0 launches, refuses --rebind-legacy when test_looks>0 or tests non-empty, and safely
+        migrates ONLY when test_looks==0 & tests==[] with fresh bound pretest-check."""
+        self._bootstrap_study(do_pretest=True, do_freeze=True)
+        st = load_state(self.study_root)
+        # Strip freeze_id and snapshot to simulate a legacy v3 frozen state
+        legacy_frozen = {
+            'route_revision': st['frozen']['route_revision'],
+            'entries': st['frozen']['entries'],
+            'run_ids_by_entry': st['frozen']['run_ids_by_entry'],
+            'statement': 'legacy freeze statement',
+            'time': '2026-01-01T00:00:00+00:00',
+        }
+        st['frozen'] = legacy_frozen
+        st['test_looks'] = 1
+        st['tests'] = [{'test_id': 't-old', 'entry': 'baseline', 'route_revision': 1, 'status': 'completed'}]
+        write_json(self.study_root / 'state.json', st)
+
+        st_info = study.status(self.study_root)
+        self.assertTrue(st_info['legacy_frozen_missing_snapshot'])
+        self.assertIsNotNone(st_info['legacy_frozen_guidance'])
+
+        # test MUST fail closed with 0 launches
+        r_test = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r_test.returncode, 1)
+        self.assertIn('legacy_frozen_missing_snapshot', r_test.stdout)
+        self.assertEqual(self._exec_count(), 0)
+
+        # freeze --rebind-legacy MUST refuse when test_looks > 0 or tests non-empty!
+        r_rebind_blocked = self._run_cli('freeze', '--root', str(self.study_root), '--rebind-legacy')
+        self.assertEqual(r_rebind_blocked.returncode, 1)
+        self.assertEqual(load_state(self.study_root)['test_looks'], 1)
+
+        # Now test clean legacy state with test_looks == 0 and tests == []
+        st['test_looks'] = 0
+        st['tests'] = []
+        write_json(self.study_root / 'state.json', st)
+
+        snap = study.snapshot(self.study_root)
+        r_chk = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-rebind', '--verdict', 'pass', '--summary', 'rebind verification',
+            '--expect-snapshot-digest', snap['snapshot_digest'],
+            '--qa-message-id', 'msg-rebind-1',
+        )
+        self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+
+        r_rebind = self._run_cli('freeze', '--root', str(self.study_root), '--rebind-legacy')
+        self.assertEqual(r_rebind.returncode, 0, r_rebind.stdout + r_rebind.stderr)
+        new_frz = json.loads(r_rebind.stdout)
+        self.assertTrue(new_frz['freeze_id'].startswith('frz-'))
+        self.assertIsNotNone(new_frz['snapshot']['snapshot_digest'])
+        self.assertIsNotNone(new_frz['rebound_from_legacy'])
+        self.assertFalse(study.status(self.study_root)['legacy_frozen_missing_snapshot'])
+
+        # Locked test now runs cleanly!
+        r_ok = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertEqual(self._exec_count(), 1)
+
+    def test_major3_pid_reuse_create_token_and_remote_handle_reconciliation(self):
+        """[MAJOR 3] Alive PID with matching proc_create_token stays blocked; same alive PID with
+        DIFFERENT proc_create_token (PID reuse) reconciles cleanly; remote_execution.json with
+        state=running requires --confirm-remote-terminated + matching --remote-terminal-receipt
+        and ALWAYS marks reconciled_consumed."""
+        self._bootstrap_study()
+        sleeper = subprocess.Popen(
+            [sys.executable, '-X', 'utf8', '-c', 'import time; time.sleep(30)'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            real_tok = get_process_create_token(sleeper.pid)
+            self.assertIsNotNone(real_tok)
+
+            # 1. Matching create token -> genuinely alive, blocked
+            tid_live, _ = self._inject_in_flight_record(
+                'baseline', sleeper.pid, proc_create_token=real_tok, spawned=True, phase='spawned',
+            )
+            with self.assertRaises(GateError) as ctx_alive:
+                study.reconcile_test(self.study_root, test_id=tid_live)
+            self.assertIn('in_flight_still_running', str(ctx_alive.exception))
+
+            # 2. Same alive PID with DIFFERENT proc_create_token (simulated PID reuse!) -> dead -> reconciles!
+            st = load_state(self.study_root)
+            st['tests'][0]['proc_create_token'] = 'synthetic-old-create-token-0001'
+            write_json(self.study_root / 'state.json', st)
+
+            res_reuse = study.reconcile_test(self.study_root, test_id=tid_live, reason='PID reused')
+            self.assertEqual(res_reuse['test_record']['status'], 'reconciled_consumed')
+            self.assertEqual(
+                res_reuse['test_record']['reconciliation']['liveness_reason'],
+                'pid_reused_create_token_mismatch',
+            )
+            self.assertTrue(res_reuse['quota_consumed'])
+            self.assertFalse(res_reuse['allows_rerun'])
+
+            # 3. Remote execution handle in state="running" blocks until receipt supplied, then reconciled_consumed
+            dead = _dead_pid()
+            tid_rem, tdir_rem = self._inject_in_flight_record(
+                'proposed_v1', dead, create_dir=True, create_run_subdirs=True,
+                spawned=False, phase='pre_spawn',
+            )
+            run_id = load_state(self.study_root)['frozen']['run_ids_by_entry']['proposed_v1'][0]
+            write_json(tdir_rem / run_id / 'remote_execution.json', {
+                'provider': 'colab',
+                'remote_run_id': 'colab-remote-777',
+                'state': 'running',
+            })
+
+            # Without receipt -> blocked!
+            r_no_rcpt = self._run_cli('reconcile-test', '--root', str(self.study_root), '--test-id', tid_rem)
+            self.assertEqual(r_no_rcpt.returncode, 1)
+            self.assertIn('remote-terminal-receipt', r_no_rcpt.stdout)
+
+            # Wrong remote_run_id in receipt -> blocked!
+            bad_rcpt = self.tmp / 'bad_receipt.json'
+            write_json(bad_rcpt, {'remote_run_id': 'wrong-id', 'state': 'terminated'})
+            r_bad = self._run_cli(
+                'reconcile-test', '--root', str(self.study_root), '--test-id', tid_rem,
+                '--confirm-remote-terminated', '--remote-terminal-receipt', str(bad_rcpt),
+            )
+            self.assertEqual(r_bad.returncode, 1)
+
+            # Valid matching receipt -> succeeds and ALWAYS marks reconciled_consumed!
+            good_rcpt = self.tmp / 'good_receipt.json'
+            write_json(good_rcpt, {'remote_run_id': 'colab-remote-777', 'state': 'terminated'})
+            r_ok = self._run_cli(
+                'reconcile-test', '--root', str(self.study_root), '--test-id', tid_rem,
+                '--confirm-remote-terminated', '--remote-terminal-receipt', str(good_rcpt),
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            rec_doc = json.loads(r_ok.stdout)
+            self.assertEqual(rec_doc['test_record']['status'], 'reconciled_consumed')
+            self.assertEqual(rec_doc['test_record']['remote_run_id'], 'colab-remote-777')
+            self.assertTrue(rec_doc['quota_consumed'])
+            self.assertFalse(rec_doc['allows_rerun'])
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=10)
+
+    def test_major5_colab_bridge_end_to_end_run_test_chunks_phi_and_failure_quota(self):
+        """[MAJOR 5] End-to-end synthetic colab_bridge.py via controller.py run (train_val_split_sha256
+        stripping test IDs) and controller.py test (chunked <2MB reassembly, PHI rejection, oversized
+        chunk/file rejection, and remote failure consuming locked quota with 0 retries)."""
+        bridge = SCRIPTS_DIR / 'colab_bridge.py'
+        splits_raw = read_json(self.split_file)
+        expected_tv_sha = colab_bridge.compute_train_val_split_sha256(splits_raw)
+
+        # Prepare Drive-style ingest dir for validation run
+        val_ingest = self.tmp / 'drive_val_ingest'
+        val_ingest.mkdir()
+        val_preds = b'case_id,pred,prob\nP061,1,0.91\n'
+        (val_ingest / 'predictions.csv').write_bytes(val_preds)
+        write_json(val_ingest / 'manifest.json', {
+            'remote_run_id': 'colab-val-001',
+            'state': 'completed',
+            'metrics': {'bacc': 0.87, 'macro_f1': 0.85},
+            'files': [{'name': 'predictions.csv', 'sha256': hashlib.sha256(val_preds).hexdigest()}],
+        })
+
+        # Prepare Drive-style ingest dir for locked test run with chunked cases.jsonl (.part00, .part01)
+        test_ingest = self.tmp / 'drive_test_ingest'
+        test_ingest.mkdir()
+        test_ids = splits_raw['splits']['test']['group_ids']
+        cases_bytes = ''.join(json.dumps({'case_id': cid, 'value': 0.9}) + '\n' for cid in test_ids).encode('utf-8')
+        mid = len(cases_bytes) // 2
+        (test_ingest / 'cases.jsonl.part00').write_bytes(cases_bytes[:mid])
+        (test_ingest / 'cases.jsonl.part01').write_bytes(cases_bytes[mid:])
+        write_json(test_ingest / 'manifest.json', {
+            'remote_run_id': 'colab-test-001',
+            'state': 'completed',
+            'metrics': {'bacc': 0.88, 'macro_f1': 0.86},
+            'files': [{
+                'name': 'cases.jsonl',
+                'sha256': hashlib.sha256(cases_bytes).hexdigest(),
+                'chunks': ['cases.jsonl.part00', 'cases.jsonl.part01'],
+            }],
+        })
+
+        # Prepare failing remote ingest dir for second frozen entry
+        fail_ingest = self.tmp / 'drive_fail_ingest'
+        fail_ingest.mkdir()
+        write_json(fail_ingest / 'manifest.json', {
+            'remote_run_id': 'colab-test-fail-002',
+            'state': 'failed',
+            'error': 'Colab GPU runtime disconnected',
+            'files': [],
+        })
+
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'colab-e2e-study'
+        cfg['seeds'] = [0]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit']['command'] = [
+            '{python}', 'audit_split.py', '--output', '{output}', '--split-file', str(self.split_file),
+        ]
+        cfg['entries'] = [
+            {
+                'id': 'baseline',
+                'role': 'baseline',
+                'description': 'Colab-bridged baseline',
+                'command': [
+                    '{python}', str(bridge), '--split', 'val',
+                    '--split-file', str(self.split_file),
+                    '--ingest-dir', str(val_ingest),
+                    '--expect-train-val-sha256', expected_tv_sha,
+                ],
+            },
+            {
+                'id': 'proposed_v1',
+                'role': 'proposed',
+                'description': 'Colab-bridged proposed',
+                'command': [
+                    '{python}', str(bridge), '--split', 'val',
+                    '--split-file', str(self.split_file),
+                    '--ingest-dir', str(val_ingest),
+                    '--expect-train-val-sha256', expected_tv_sha,
+                ],
+            },
+        ]
+        # Dynamic wrapper script selects test_ingest for baseline and fail_ingest for proposed_v1,
+        # while counting invocations.
+        wrapper = self.code / 'run_colab_test.py'
+        wrapper.write_text(
+            'import argparse, os, subprocess, sys\n'
+            'from pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--entry", required=True)\n'
+            'p.add_argument("--output", required=True)\n'
+            'p.add_argument("--run-dir", required=True)\n'
+            'p.add_argument("--counter-file", required=True)\n'
+            'p.add_argument("--bridge", required=True)\n'
+            'p.add_argument("--split-file", required=True)\n'
+            'p.add_argument("--ok-ingest", required=True)\n'
+            'p.add_argument("--fail-ingest", required=True)\n'
+            'args = p.parse_args()\n'
+            'with Path(args.counter_file).open("a", encoding="utf-8") as cf:\n'
+            '    cf.write(f"{args.entry}:{os.getpid()}\\n")\n'
+            'ingest = args.ok_ingest if args.entry == "baseline" else args.fail_ingest\n'
+            'r = subprocess.run([sys.executable, "-B", "-X", "utf8", args.bridge,\n'
+            '    "--split", "test", "--split-file", args.split_file,\n'
+            '    "--output-dir", args.output, "--ingest-dir", ingest])\n'
+            'sys.exit(r.returncode)\n',
+            encoding='utf-8',
+        )
+        cfg['test']['command'] = [
+            '{python}', 'run_colab_test.py',
+            '--entry', '{entry}', '--run-dir', '{run_dir}', '--output', '{output}',
+            '--counter-file', str(self.counter_file),
+            '--bridge', str(bridge),
+            '--split-file', str(self.split_file),
+            '--ok-ingest', str(test_ingest),
+            '--fail-ingest', str(fail_ingest),
+        ]
+        cfg_path = self.tmp / 'colab-config.json'
+        write_json(cfg_path, cfg)
+
+        self.assertEqual(self._run_cli('init', '--root', str(self.study_root), '--config', str(cfg_path)).returncode, 0)
+        aud = study.audit(self.study_root)
+        self.assertEqual(aud['train_val_split_sha256'], expected_tv_sha)
+
+        # 1. controller.py run via colab_bridge (--split val strips test records!)
+        r_run1 = self._run_cli('run', '--root', str(self.study_root), '--entry', 'baseline', '--seed', '0')
+        self.assertEqual(r_run1.returncode, 0, r_run1.stdout + r_run1.stderr)
+        run1 = json.loads(r_run1.stdout)
+        self.assertEqual(run1['status'], 'completed')
+        self.assertEqual(run1['remote_run_id'], 'colab-val-001')
+        run1_dir = self.study_root / 'runs' / run1['run_id']
+        staged_val = read_json(run1_dir / 'staged_train_val_split.json')
+        self.assertNotIn('test', staged_val['splits'], 'Exploration staging MUST strip test split')
+        self.assertEqual(read_json(run1_dir / 'remote_execution.json')['state'], 'completed')
+
+        r_run2 = self._run_cli('run', '--root', str(self.study_root), '--entry', 'proposed_v1', '--seed', '0')
+        self.assertEqual(r_run2.returncode, 0, r_run2.stdout + r_run2.stderr)
+
+        # Snapshot -> bound pretest-check -> freeze
+        snap = study.snapshot(self.study_root)
+        self.assertEqual(snap['train_val_split_sha256'], expected_tv_sha)
+        study.pretest_check(
+            self.study_root, 'qa-colab', 'pass', 'verified colab bridge',
+            expect_snapshot_digest=snap['snapshot_digest'],
+        )
+        study.freeze(self.study_root, ['baseline', 'proposed_v1'], 'freeze colab entries')
+
+        # 2. controller.py test on baseline reassembles chunked cases.jsonl and succeeds!
+        r_t1 = self._run_cli('test', '--root', str(self.study_root), '--entry', 'baseline')
+        self.assertEqual(r_t1.returncode, 0, r_t1.stdout + r_t1.stderr)
+        t1 = json.loads(r_t1.stdout)
+        self.assertEqual(t1['status'], 'completed')
+        self.assertEqual(t1['remote_run_id'], 'colab-test-001')
+
+        # 3. controller.py test on proposed_v1 fails remotely -> exits 1, consumes quota, 0 retry launches!
+        r_t2 = self._run_cli('test', '--root', str(self.study_root), '--entry', 'proposed_v1')
+        self.assertEqual(r_t2.returncode, 1)
+        t2 = json.loads(r_t2.stdout)
+        self.assertEqual(t2['status'], 'failed')
+        self.assertTrue(t2['quota_consumed'])
+        self.assertEqual(self._exec_count(), 2)
+
+        r_t2_retry = self._run_cli('test', '--root', str(self.study_root), '--entry', 'proposed_v1')
+        self.assertEqual(r_t2_retry.returncode, 1)
+        self.assertEqual(self._exec_count(), 2, 'Remote failure must permanently consume quota (0 retry launches)')
+
+        # 4. Direct colab_bridge guardrails: PHI column rejection, SHA mismatch, oversized chunk & oversized file
+        phi_dir = self.tmp / 'phi_ingest'
+        phi_dir.mkdir()
+        phi_csv = b'case_id,patient_name,prob\nP001,John Doe,0.9\n'
+        (phi_dir / 'preds.csv').write_bytes(phi_csv)
+        write_json(phi_dir / 'manifest.json', {
+            'state': 'completed',
+            'metrics': {'bacc': 0.9},
+            'files': [{'name': 'preds.csv', 'sha256': hashlib.sha256(phi_csv).hexdigest()}],
+        })
+        phi_out = self.tmp / 'phi_out'
+        rc_phi = colab_bridge.main([
+            '--split', 'val', '--split-file', str(self.split_file),
+            '--output-dir', str(phi_out), '--ingest-dir', str(phi_dir),
+        ])
+        self.assertNotEqual(rc_phi, 0, 'PHI column must be rejected with non-zero exit')
+        self.assertEqual(read_json(phi_out / 'remote_execution.json')['state'], 'failed')
+
+        # SHA-256 mismatch rejected
+        bad_sha_dir = self.tmp / 'bad_sha_ingest'
+        bad_sha_dir.mkdir()
+        (bad_sha_dir / 'preds.csv').write_bytes(b'case_id,prob\nP001,0.5\n')
+        write_json(bad_sha_dir / 'manifest.json', {
+            'state': 'completed',
+            'metrics': {'bacc': 0.9},
+            'files': [{'name': 'preds.csv', 'sha256': '0' * 64}],
+        })
+        rc_sha = colab_bridge.main([
+            '--split', 'val', '--split-file', str(self.split_file),
+            '--output-dir', str(self.tmp / 'sha_out'), '--ingest-dir', str(bad_sha_dir),
+        ])
+        self.assertNotEqual(rc_sha, 0)
+
+        # Oversized chunk (>= 2.0 MB) rejected
+        big_chunk_dir = self.tmp / 'big_chunk_ingest'
+        big_chunk_dir.mkdir()
+        big_chunk = b'a' * colab_bridge.MAX_CHUNK_BYTES
+        (big_chunk_dir / 'preds.bin.part00').write_bytes(big_chunk)
+        write_json(big_chunk_dir / 'manifest.json', {
+            'state': 'completed',
+            'metrics': {'bacc': 0.9},
+            'files': [{
+                'name': 'preds.bin',
+                'sha256': hashlib.sha256(big_chunk).hexdigest(),
+                'chunks': ['preds.bin.part00'],
+            }],
+        })
+        rc_chunk = colab_bridge.main([
+            '--split', 'val', '--split-file', str(self.split_file),
+            '--output-dir', str(self.tmp / 'chunk_out'), '--ingest-dir', str(big_chunk_dir),
+        ])
+        self.assertNotEqual(rc_chunk, 0)
+
+        # Oversized single file (> 2.9 MB) rejected
+        big_file_dir = self.tmp / 'big_file_ingest'
+        big_file_dir.mkdir()
+        big_data = b'b' * (colab_bridge.MAX_FILE_BYTES + 1)
+        (big_file_dir / 'preds.bin').write_bytes(big_data)
+        write_json(big_file_dir / 'manifest.json', {
+            'state': 'completed',
+            'metrics': {'bacc': 0.9},
+            'files': [{'name': 'preds.bin', 'sha256': hashlib.sha256(big_data).hexdigest()}],
+        })
+        rc_big = colab_bridge.main([
+            '--split', 'val', '--split-file', str(self.split_file),
+            '--output-dir', str(self.tmp / 'big_out'), '--ingest-dir', str(big_file_dir),
+        ])
+        self.assertNotEqual(rc_big, 0)
 
 
 if __name__ == '__main__':

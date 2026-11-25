@@ -6,14 +6,51 @@ import json
 from pathlib import Path
 import sys
 
-from medexp.common import safe_path
+from medexp.common import GateError, require, safe_path
 from medexp import study
+
+EXEC_ACTIONS = frozenset({'run', 'test', 'audit', 'pretest-check', 'freeze', 'finalize'})
+FAIL_STATUSES = frozenset({'failed', 'timed_out', 'blocked', 'error', 'reconciled_consumed'})
 
 
 def _csv_list(raw: str | None) -> list[str]:
     if not raw:
         return []
     return [x.strip() for x in raw.split(',') if x.strip()]
+
+
+def _multi_csv_list(items: list[str] | None) -> list[str] | None:
+    if items is None:
+        return None
+    out: list[str] = []
+    for raw in items:
+        for part in raw.split(','):
+            val = part.strip()
+            if val:
+                out.append(val)
+    return out
+
+
+def _resolve_study_root(root_arg: str | None, study_arg: str | None = None,
+                        project_root_arg: str | None = None) -> Path:
+    direct = root_arg or study_arg
+    if direct:
+        return safe_path(direct)
+    if project_root_arg:
+        pr = safe_path(project_root_arg)
+        if (pr / 'state.json').is_file() and (pr / 'config.json').is_file():
+            return pr
+        analysis_dir = pr / '01_analysis'
+        if analysis_dir.is_dir():
+            cands = sorted(
+                p.parent for p in analysis_dir.glob('*/state.json')
+                if (p.parent / 'config.json').is_file()
+            )
+            require(len(cands) == 1,
+                    f'在 {analysis_dir} 下找到 {len(cands)} 个课题目录，请通过 --root / --study 明确指定')
+            return cands[0]
+        raise GateError(f'无法从 --project-root 定位受管课题目录（缺少 state.json/config.json）: {pr}')
+    raise GateError('请提供 --root（或 --study / --project-root）指定受管课题目录')
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,19 +86,37 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument('--invalidate-entries', default='')
 
     p_status = sub.add_parser('status', help='查看当前路线、预算余额、有效验证结果与测试状态')
-    p_status.add_argument('--root', required=True)
+    p_status.add_argument('--root', default=None)
+    p_status.add_argument('--study', default=None)
+    p_status.add_argument('--project-root', default=None)
 
-    p_chk = sub.add_parser('pretest-check', help='冻结测试前登记一次独立只读核查')
+    p_snap = sub.add_parser('snapshot', help='严格只读零写入计算当前执行身份快照（不创建锁或临时文件）')
+    p_snap.add_argument('--root', default=None)
+    p_snap.add_argument('--study', default=None)
+    p_snap.add_argument('--project-root', default=None)
+
+    p_chk = sub.add_parser('pretest-check', help='冻结测试前登记一次绑定快照身份的独立只读核查')
     p_chk.add_argument('--root', required=True)
     p_chk.add_argument('--reviewer', required=True)
     p_chk.add_argument('--verdict', choices=('pass', 'block'), required=True)
     p_chk.add_argument('--summary', required=True)
     p_chk.add_argument('--checked-files', default='')
+    p_chk.add_argument('--expect-snapshot-digest', default=None)
+    p_chk.add_argument('--expect-route-id', default=None)
+    p_chk.add_argument('--expect-route-revision', type=int, default=None)
+    p_chk.add_argument('--expect-split-hash', default=None)
+    p_chk.add_argument('--expect-code-sha256', default=None)
+    p_chk.add_argument('--expect-config-sha256', default=None)
+    p_chk.add_argument('--expect-val-run-ids', action='append', default=None)
+    p_chk.add_argument('--qa-message-id', default=None)
+    p_chk.add_argument('--verdict-token-file', default=None)
+    p_chk.add_argument('--legacy-unverified', action='store_true')
 
     p_frz = sub.add_parser('freeze', help='作者选定最终路线并冻结条目（此后禁止继续探索）')
     p_frz.add_argument('--root', required=True)
-    p_frz.add_argument('--entries', required=True)
-    p_frz.add_argument('--statement', required=True)
+    p_frz.add_argument('--entries', default=None)
+    p_frz.add_argument('--statement', default=None)
+    p_frz.add_argument('--rebind-legacy', action='store_true')
 
     p_test = sub.add_parser('test', help='对已冻结条目执行锁定测试集评估（仅报告，不回流选型）')
     p_test.add_argument('--root', required=True)
@@ -73,18 +128,26 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument('--entry', default=None)
     p_rec.add_argument('--test-id', default=None)
     p_rec.add_argument('--reason', default='')
+    p_rec.add_argument('--confirm-remote-terminated', action='store_true')
+    p_rec.add_argument('--remote-terminal-receipt', default=None)
 
-    p_fin = sub.add_parser('finalize', help='定稿收口：保留唯一干净最终路线计划书并生成终版报告')
+    p_fin = sub.add_parser('finalize', help='定稿收口：校验锁定测试完整并生成终版报告（此后禁止新评估）')
     p_fin.add_argument('--root', required=True)
     p_fin.add_argument('--plan-file', default=None)
     p_fin.add_argument('--no-rework', action='store_true')
+    p_fin.add_argument('--allow-incomplete-test-reason', default=None)
+    p_fin.add_argument('--approved-by', default=None)
 
     p_exp = sub.add_parser('export', help='导出 report.md 与 report.json')
     p_exp.add_argument('--root', required=True)
 
     args = parser.parse_args(argv)
     try:
-        root = safe_path(args.root)
+        if args.action in ('status', 'snapshot'):
+            root = _resolve_study_root(args.root, args.study, args.project_root)
+        else:
+            root = safe_path(args.root)
+
         if args.action == 'init':
             res = study.init(root, Path(args.config), args.authorization)
         elif args.action == 'audit':
@@ -106,25 +169,63 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.action == 'status':
             res = study.status(root)
+        elif args.action == 'snapshot':
+            res = study.snapshot(root)
         elif args.action == 'pretest-check':
-            res = study.pretest_check(root, args.reviewer, args.verdict, args.summary,
-                                      _csv_list(args.checked_files))
+            res = study.pretest_check(
+                root, args.reviewer, args.verdict, args.summary,
+                _csv_list(args.checked_files),
+                expect_snapshot_digest=args.expect_snapshot_digest,
+                expect_route_id=args.expect_route_id,
+                expect_route_revision=args.expect_route_revision,
+                expect_split_hash=args.expect_split_hash,
+                expect_code_sha256=args.expect_code_sha256,
+                expect_config_sha256=args.expect_config_sha256,
+                expect_val_run_ids=_multi_csv_list(args.expect_val_run_ids),
+                qa_message_id=args.qa_message_id,
+                verdict_token_file=Path(args.verdict_token_file) if args.verdict_token_file else None,
+                legacy_unverified=bool(args.legacy_unverified),
+            )
         elif args.action == 'freeze':
-            res = study.freeze(root, _csv_list(args.entries), args.statement)
+            entries_list = _csv_list(args.entries) if args.entries else None
+            res = study.freeze(root, entries_list, args.statement, rebind_legacy=bool(args.rebind_legacy))
         elif args.action == 'test':
             res = study.run_test(root, args.entry, args.rationale)
         elif args.action == 'reconcile-test':
-            res = study.reconcile_test(root, entry_id=args.entry, test_id=args.test_id, reason=args.reason)
+            res = study.reconcile_test(
+                root,
+                entry_id=args.entry,
+                test_id=args.test_id,
+                reason=args.reason,
+                confirm_remote_terminated=bool(args.confirm_remote_terminated),
+                remote_terminal_receipt=Path(args.remote_terminal_receipt) if args.remote_terminal_receipt else None,
+            )
         elif args.action == 'finalize':
-            res = study.finalize_study(root, Path(args.plan_file) if args.plan_file else None,
-                                       mark_rework=not args.no_rework)
+            res = study.finalize_study(
+                root,
+                Path(args.plan_file) if args.plan_file else None,
+                mark_rework=not args.no_rework,
+                allow_incomplete_test_reason=args.allow_incomplete_test_reason,
+                approved_by=args.approved_by,
+            )
         else:
             res = study.export_report(root)
+
         print(json.dumps(res, ensure_ascii=False, allow_nan=False, indent=2))
+        if isinstance(res, dict):
+            if res.get('ok') is False:
+                return 1
+            if args.action in EXEC_ACTIONS and res.get('status') in FAIL_STATUSES:
+                return 1
         return 0
     except Exception as exc:
-        print(json.dumps({'error': type(exc).__name__, 'message': str(exc)}, ensure_ascii=False))
-        return 2
+        print(json.dumps({
+            'ok': False,
+            'status': 'error',
+            'error': type(exc).__name__,
+            'message': str(exc),
+        }, ensure_ascii=False))
+        return 1
 
 
 if __name__ == '__main__':
