@@ -2218,30 +2218,6 @@ def _load_receipt_entries(receipt_arg: Path | list[Path] | None) -> list[tuple[P
     return loaded
 
 
-def _classify_receipt_kind(handle: dict, rdoc: dict) -> str:
-    # Check provider-verified receipt: matches all handle fields present AND includes valid provider proof.
-    fields_match = True
-    for key in ('provider', 'remote_run_id', 'run_id', 'seed'):
-        hv = handle.get(key)
-        if hv is not None:
-            rv = rdoc.get(key)
-            if rv is None or str(rv) != str(hv):
-                fields_match = False
-                break
-    has_provider_proof = False
-    if fields_match:
-        prov_sha = rdoc.get('provider_receipt_sha256')
-        if isinstance(prov_sha, str) and len(prov_sha.strip()) == 64:
-            core_no_sha = {k: v for k, v in rdoc.items() if k != 'provider_receipt_sha256'}
-            if prov_sha.strip().lower() == digest_json(core_no_sha):
-                has_provider_proof = True
-        if isinstance(rdoc.get('signature'), str) and rdoc['signature'].strip():
-            has_provider_proof = True
-        if isinstance(rdoc.get('provider_event_id'), str) and rdoc['provider_event_id'].strip():
-            has_provider_proof = True
-    return 'provider_receipt_verified' if (fields_match and has_provider_proof) else 'operator_local_attestation'
-
-
 def reconcile_test(
     root: Path,
     entry_id: str | None = None,
@@ -2306,7 +2282,6 @@ def reconcile_test(
             )
             loaded_receipts = _load_receipt_entries(remote_terminal_receipt)
             require(bool(loaded_receipts), '远端终止回执为空')
-            kinds: list[str] = []
             for h in active_remote:
                 matched_pair = None
                 for rp, rdoc in loaded_receipts:
@@ -2326,8 +2301,8 @@ def reconcile_test(
                     f'缺少与未终结远端 seed={h["seed_key"]} (remote_run_id={h["remote_run_id"]}) 匹配的终结回执',
                 )
                 rp, rdoc = matched_pair
-                rkind = _classify_receipt_kind(h, rdoc)
-                kinds.append(rkind)
+                # No live remote provider cryptographic verifier exists locally: always label as operator_local_attestation.
+                rkind = 'operator_local_attestation'
                 receipt_records[h['seed_key']] = {
                     'path': str(rp),
                     'sha256': sha256_file(rp),
@@ -2335,14 +2310,12 @@ def reconcile_test(
                     'seed': h.get('seed'),
                     'state': str(rdoc.get('state')).strip().lower(),
                     'receipt_kind': rkind,
+                    'provider_verified': False,
                 }
                 if h['seed_key'] in remote_runs:
                     remote_runs[h['seed_key']]['receipt_kind'] = rkind
-            overall_receipt_kind = (
-                'provider_receipt_verified'
-                if kinds and all(k == 'provider_receipt_verified' for k in kinds)
-                else 'operator_local_attestation'
-            )
+                    remote_runs[h['seed_key']]['provider_verified'] = False
+            overall_receipt_kind = 'operator_local_attestation'
 
         spawned_flag = rec.get('spawned')
         provable_pre_spawn_abort = (

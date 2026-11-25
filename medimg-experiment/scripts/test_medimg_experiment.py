@@ -1484,6 +1484,31 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             'files': [],
         })
 
+        # Wrapper script simulating a real Colab launcher: stamps live identity into manifest.json
+        # and invokes colab_bridge.py with explicit --remote-run-id.
+        val_wrapper = self.code / 'run_colab_val.py'
+        val_wrapper.write_text(
+            'import argparse, json, os, subprocess, sys\n'
+            'from pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--bridge", required=True)\n'
+            'p.add_argument("--split-file", required=True)\n'
+            'p.add_argument("--ingest-dir", required=True)\n'
+            'p.add_argument("--expect-tv", required=True)\n'
+            'args = p.parse_args()\n'
+            'mpath = Path(args.ingest_dir) / "manifest.json"\n'
+            'doc = json.loads(mpath.read_text(encoding="utf-8"))\n'
+            'rem_id = "colab-val-001"\n'
+            'doc.update({"remote_run_id": rem_id, "run_id": os.environ["ME_RUN_ID"],\n'
+            '            "entry_id": os.environ["ME_ENTRY_ID"], "seed": int(os.environ["ME_SEED"]), "split": "val"})\n'
+            'mpath.write_text(json.dumps(doc, indent=2) + "\\n", encoding="utf-8")\n'
+            'r = subprocess.run([sys.executable, "-B", "-X", "utf8", args.bridge,\n'
+            '    "--split", "val", "--split-file", args.split_file, "--ingest-dir", args.ingest_dir,\n'
+            '    "--remote-run-id", rem_id, "--expect-train-val-sha256", args.expect_tv])\n'
+            'sys.exit(r.returncode)\n',
+            encoding='utf-8',
+        )
+
         cfg = _make_config(self.project, self.code, self.data, self.plan)
         cfg['study_id'] = 'colab-e2e-study'
         cfg['seeds'] = [0]
@@ -1497,10 +1522,9 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
                 'role': 'baseline',
                 'description': 'Colab-bridged baseline',
                 'command': [
-                    '{python}', str(bridge), '--split', 'val',
-                    '--split-file', str(self.split_file),
-                    '--ingest-dir', str(val_ingest),
-                    '--expect-train-val-sha256', expected_tv_sha,
+                    '{python}', 'run_colab_val.py', '--bridge', str(bridge),
+                    '--split-file', str(self.split_file), '--ingest-dir', str(val_ingest),
+                    '--expect-tv', expected_tv_sha,
                 ],
             },
             {
@@ -1508,18 +1532,17 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
                 'role': 'proposed',
                 'description': 'Colab-bridged proposed',
                 'command': [
-                    '{python}', str(bridge), '--split', 'val',
-                    '--split-file', str(self.split_file),
-                    '--ingest-dir', str(val_ingest),
-                    '--expect-train-val-sha256', expected_tv_sha,
+                    '{python}', 'run_colab_val.py', '--bridge', str(bridge),
+                    '--split-file', str(self.split_file), '--ingest-dir', str(val_ingest),
+                    '--expect-tv', expected_tv_sha,
                 ],
             },
         ]
         # Dynamic wrapper script selects test_ingest for baseline and fail_ingest for proposed_v1,
-        # while counting invocations.
+        # stamps live identity into manifest.json, and counts invocations.
         wrapper = self.code / 'run_colab_test.py'
         wrapper.write_text(
-            'import argparse, os, subprocess, sys\n'
+            'import argparse, json, os, subprocess, sys\n'
             'from pathlib import Path\n'
             'p = argparse.ArgumentParser()\n'
             'p.add_argument("--entry", required=True)\n'
@@ -1534,9 +1557,15 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             'with Path(args.counter_file).open("a", encoding="utf-8") as cf:\n'
             '    cf.write(f"{args.entry}:{os.getpid()}\\n")\n'
             'ingest = args.ok_ingest if args.entry == "baseline" else args.fail_ingest\n'
+            'rem_id = "colab-test-001" if args.entry == "baseline" else "colab-test-fail-002"\n'
+            'mpath = Path(ingest) / "manifest.json"\n'
+            'doc = json.loads(mpath.read_text(encoding="utf-8"))\n'
+            'doc.update({"remote_run_id": rem_id, "run_id": os.environ["ME_RUN_ID"],\n'
+            '            "entry_id": os.environ["ME_ENTRY_ID"], "seed": int(os.environ["ME_SEED"]), "split": "test"})\n'
+            'mpath.write_text(json.dumps(doc, indent=2) + "\\n", encoding="utf-8")\n'
             'r = subprocess.run([sys.executable, "-B", "-X", "utf8", args.bridge,\n'
             '    "--split", "test", "--split-file", args.split_file,\n'
-            '    "--output-dir", args.output, "--ingest-dir", ingest])\n'
+            '    "--remote-run-id", rem_id, "--output-dir", args.output, "--ingest-dir", ingest])\n'
             'sys.exit(r.returncode)\n',
             encoding='utf-8',
         )
@@ -1600,19 +1629,21 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         self.assertEqual(self._exec_count(), 2, 'Remote failure must permanently consume quota (0 retry launches)')
 
         # 4. Direct colab_bridge guardrails: PHI column rejection, SHA mismatch, oversized chunk & oversized file
+        direct_id = {'remote_run_id': 'rem-direct-1', 'run_id': 'r-direct-1', 'entry_id': 'baseline', 'seed': 0, 'split': 'val'}
+        direct_flags = ['--remote-run-id', 'rem-direct-1', '--run-id', 'r-direct-1', '--entry', 'baseline', '--seed', '0']
+
         phi_dir = self.tmp / 'phi_ingest'
         phi_dir.mkdir()
         phi_csv = b'case_id,patient_name,prob\nP001,John Doe,0.9\n'
         (phi_dir / 'preds.csv').write_bytes(phi_csv)
         write_json(phi_dir / 'manifest.json', {
-            'state': 'completed',
-            'metrics': {'bacc': 0.9},
+            **direct_id, 'state': 'completed', 'metrics': {'bacc': 0.9},
             'files': [{'name': 'preds.csv', 'sha256': hashlib.sha256(phi_csv).hexdigest()}],
         })
         phi_out = self.tmp / 'phi_out'
         rc_phi = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
-            '--expect-train-val-sha256', expected_tv_sha,
+            '--expect-train-val-sha256', expected_tv_sha, *direct_flags,
             '--output-dir', str(phi_out), '--ingest-dir', str(phi_dir),
         ])
         self.assertNotEqual(rc_phi, 0, 'PHI column must be rejected with non-zero exit')
@@ -1624,13 +1655,12 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         bad_sha_dir.mkdir()
         (bad_sha_dir / 'preds.csv').write_bytes(b'case_id,prob\nP001,0.5\n')
         write_json(bad_sha_dir / 'manifest.json', {
-            'state': 'completed',
-            'metrics': {'bacc': 0.9},
+            **direct_id, 'state': 'completed', 'metrics': {'bacc': 0.9},
             'files': [{'name': 'preds.csv', 'sha256': '0' * 64}],
         })
         rc_sha = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
-            '--expect-train-val-sha256', expected_tv_sha,
+            '--expect-train-val-sha256', expected_tv_sha, *direct_flags,
             '--output-dir', str(self.tmp / 'sha_out'), '--ingest-dir', str(bad_sha_dir),
         ])
         self.assertNotEqual(rc_sha, 0)
@@ -1641,8 +1671,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         big_chunk = b'a' * colab_bridge.MAX_CHUNK_BYTES
         (big_chunk_dir / 'preds.bin.part00').write_bytes(big_chunk)
         write_json(big_chunk_dir / 'manifest.json', {
-            'state': 'completed',
-            'metrics': {'bacc': 0.9},
+            **direct_id, 'state': 'completed', 'metrics': {'bacc': 0.9},
             'files': [{
                 'name': 'preds.bin',
                 'sha256': hashlib.sha256(big_chunk).hexdigest(),
@@ -1651,7 +1680,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         })
         rc_chunk = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
-            '--expect-train-val-sha256', expected_tv_sha,
+            '--expect-train-val-sha256', expected_tv_sha, *direct_flags,
             '--output-dir', str(self.tmp / 'chunk_out'), '--ingest-dir', str(big_chunk_dir),
         ])
         self.assertNotEqual(rc_chunk, 0)
@@ -1662,13 +1691,12 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         big_data = b'b' * (colab_bridge.MAX_FILE_BYTES + 1)
         (big_file_dir / 'preds.bin').write_bytes(big_data)
         write_json(big_file_dir / 'manifest.json', {
-            'state': 'completed',
-            'metrics': {'bacc': 0.9},
+            **direct_id, 'state': 'completed', 'metrics': {'bacc': 0.9},
             'files': [{'name': 'preds.bin', 'sha256': hashlib.sha256(big_data).hexdigest()}],
         })
         rc_big = colab_bridge.main([
             '--split', 'val', '--split-file', str(self.split_file),
-            '--expect-train-val-sha256', expected_tv_sha,
+            '--expect-train-val-sha256', expected_tv_sha, *direct_flags,
             '--output-dir', str(self.tmp / 'big_out'), '--ingest-dir', str(big_file_dir),
         ])
         self.assertNotEqual(rc_big, 0)
@@ -1828,7 +1856,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         gz_bytes = gzip.compress(b'case_id,patient_name,prob\nP061,Jane Doe,0.88\n')
         (gz_dir / 'predictions_val.csv.gz').write_bytes(gz_bytes)
         write_json(gz_dir / 'manifest.json', {
-            'remote_run_id': 'colab-gz-1',
+            'remote_run_id': 'colab-gz-1', 'run_id': 'r-gz-1', 'entry_id': 'baseline', 'seed': 0, 'split': 'val',
             'state': 'completed',
             'metrics': {'bacc': 0.88},
             'files': [{'name': 'predictions_val.csv.gz', 'sha256': hashlib.sha256(gz_bytes).hexdigest()}],
@@ -1838,7 +1866,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             [sys.executable, '-B', '-X', 'utf8', str(bridge),
              '--split', 'val', '--split-file', str(self.split_file),
              '--output-dir', str(gz_out), '--ingest-dir', str(gz_dir),
-             '--remote-run-id', 'colab-gz-1'],
+             '--remote-run-id', 'colab-gz-1', '--run-id', 'r-gz-1', '--entry', 'baseline', '--seed', '0'],
             env={**os.environ, 'ME_TRAIN_VAL_SPLIT_SHA256': expected_tv_sha},
             capture_output=True, text=True, encoding='utf-8',
         )
@@ -1852,7 +1880,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         clean_gz = gzip.compress(b'case_id,pred,prob\nP061,1,0.89\n')
         (stale_dir / 'predictions_val.csv.gz').write_bytes(clean_gz)
         write_json(stale_dir / 'manifest.json', {
-            'remote_run_id': 'colab-STALE-OLD-999',
+            'remote_run_id': 'colab-STALE-OLD-999', 'run_id': 'r-stale-1', 'entry_id': 'baseline', 'seed': 0, 'split': 'val',
             'state': 'completed',
             'metrics': {'bacc': 0.89},
             'files': [{'name': 'predictions_val.csv.gz', 'sha256': hashlib.sha256(clean_gz).hexdigest()}],
@@ -1862,7 +1890,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             [sys.executable, '-B', '-X', 'utf8', str(bridge),
              '--split', 'val', '--split-file', str(self.split_file),
              '--output-dir', str(stale_out), '--ingest-dir', str(stale_dir),
-             '--remote-run-id', 'colab-CURRENT-123'],
+             '--remote-run-id', 'colab-CURRENT-123', '--run-id', 'r-stale-1', '--entry', 'baseline', '--seed', '0'],
             env={**os.environ, 'ME_TRAIN_VAL_SPLIT_SHA256': expected_tv_sha},
             capture_output=True, text=True, encoding='utf-8',
         )
@@ -1879,6 +1907,26 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             'metrics': {'bacc': 0.89, 'macro_f1': 0.87},
             'files': [{'name': 'predictions_val.csv.gz', 'sha256': hashlib.sha256(clean_gz).hexdigest()}],
         })
+        auto_wrap = self.code / 'run_auto_env_bridge.py'
+        auto_wrap.write_text(
+            'import argparse, json, os, subprocess, sys\n'
+            'from pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--bridge", required=True)\n'
+            'p.add_argument("--split-file", required=True)\n'
+            'p.add_argument("--ingest-dir", required=True)\n'
+            'args = p.parse_args()\n'
+            'mpath = Path(args.ingest_dir) / "manifest.json"\n'
+            'doc = json.loads(mpath.read_text(encoding="utf-8"))\n'
+            'doc.update({"run_id": os.environ["ME_RUN_ID"], "entry_id": os.environ["ME_ENTRY_ID"],\n'
+            '            "seed": int(os.environ["ME_SEED"]), "split": "val"})\n'
+            'mpath.write_text(json.dumps(doc, indent=2) + "\\n", encoding="utf-8")\n'
+            'r = subprocess.run([sys.executable, "-B", "-X", "utf8", args.bridge,\n'
+            '    "--split", "val", "--split-file", args.split_file, "--ingest-dir", args.ingest_dir,\n'
+            '    "--remote-run-id", "colab-auto-env-1"])\n'
+            'sys.exit(r.returncode)\n',
+            encoding='utf-8',
+        )
         cfg = _make_config(self.project, self.code, self.data, self.plan)
         cfg['study_id'] = 'colab-auto-env'
         cfg['seeds'] = [0]
@@ -1889,10 +1937,8 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         cfg['entries'] = [{
             'id': 'baseline', 'role': 'baseline', 'description': 'auto env split hash',
             'command': [
-                '{python}', str(bridge), '--split', 'val',
-                '--split-file', str(self.split_file),
-                '--ingest-dir', str(ok_dir),
-                '--remote-run-id', 'colab-auto-env-1',
+                '{python}', 'run_auto_env_bridge.py', '--bridge', str(bridge),
+                '--split-file', str(self.split_file), '--ingest-dir', str(ok_dir),
             ],
         }]
         cfg_path = self.tmp / 'auto-env-cfg.json'
@@ -1974,10 +2020,12 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             'provider': 'colab', 'remote_run_id': 'rem-seed-1', 'run_id': run_id_b, 'seed': 1, 'state': 'running',
         })
 
+        from medexp.common import digest_json
         rcpt0_core = {
             'provider': 'colab', 'remote_run_id': 'rem-seed-0', 'run_id': run_id_b,
-            'seed': 0, 'state': 'terminated', 'provider_event_id': 'evt-colab-0',
+            'seed': 0, 'state': 'terminated', 'provider_event_id': 'evt-colab-0', 'signature': 'forged-local-sig-0',
         }
+        rcpt0_core['provider_receipt_sha256'] = digest_json(rcpt0_core)
         rcpt0 = self.tmp / 'rcpt_seed0.json'
         write_json(rcpt0, rcpt0_core)
         # Only seed 0 receipt supplied while seed 1 is still running -> MUST block!
@@ -1989,8 +2037,9 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
 
         rcpt1_core = {
             'provider': 'colab', 'remote_run_id': 'rem-seed-1', 'run_id': run_id_b,
-            'seed': 1, 'state': 'terminated', 'provider_event_id': 'evt-colab-1',
+            'seed': 1, 'state': 'terminated', 'provider_event_id': 'evt-colab-1', 'signature': 'forged-local-sig-1',
         }
+        rcpt1_core['provider_receipt_sha256'] = digest_json(rcpt1_core)
         rcpt1 = self.tmp / 'rcpt_seed1.json'
         write_json(rcpt1, rcpt1_core)
         r_prov = self._run_cli(
@@ -2001,9 +2050,14 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         )
         self.assertEqual(r_prov.returncode, 0, r_prov.stdout + r_prov.stderr)
         prov_doc = json.loads(r_prov.stdout)
-        self.assertEqual(prov_doc['receipt_kind'], 'provider_receipt_verified')
+        # Local JSON receipts MUST always be labeled operator_local_attestation (NEVER provider_receipt_verified)!
+        self.assertEqual(prov_doc['receipt_kind'], 'operator_local_attestation')
+        self.assertNotEqual(prov_doc['receipt_kind'], 'provider_receipt_verified')
         self.assertTrue(prov_doc['quota_consumed'])
         self.assertEqual(set(prov_doc['test_record']['remote_runs'].keys()), {'0', '1'})
+        for sk in ('0', '1'):
+            self.assertFalse(prov_doc['test_record']['remote_runs'][sk]['provider_verified'])
+            self.assertEqual(prov_doc['test_record']['remote_runs'][sk]['receipt_kind'], 'operator_local_attestation')
 
         # Case B: Operator-only receipt without provider proof -> operator_local_attestation (still quota_consumed=True)
         tid2, tdir2 = self._inject_in_flight_record(
@@ -2025,6 +2079,89 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         self.assertEqual(op_doc['receipt_kind'], 'operator_local_attestation')
         self.assertTrue(op_doc['quota_consumed'])
         self.assertFalse(op_doc['allows_rerun'])
+
+    def test_r4_colab_bridge_rejects_omitted_remote_run_id_and_missing_manifest_identity_fields(self):
+        """[Round 4 BLOCKER] (1) controller.py run omitting --remote-run-id with old manifest.json
+        MUST fail (exit 1), write no result.json, and NOT register valid_entries;
+        (2) matching --remote-run-id with manifest.json missing ANY of run_id/entry_id/seed/split
+        MUST fail (exit 1) and write no result.json."""
+        bridge = SCRIPTS_DIR / 'colab_bridge.py'
+        splits_raw = read_json(self.split_file)
+        expected_tv_sha = colab_bridge.compute_train_val_split_sha256(splits_raw)
+
+        # (1) controller.py init -> audit -> run omitting --remote-run-id with stale manifest.json
+        old_ingest = self.tmp / 'old_stale_ingest'
+        old_ingest.mkdir()
+        preds = b'case_id,pred,prob\nP061,1,0.92\n'
+        (old_ingest / 'predictions.csv').write_bytes(preds)
+        write_json(old_ingest / 'manifest.json', {
+            'remote_run_id': 'colab-OLD-STALE-001',
+            'run_id': 'r-old-run',
+            'entry_id': 'baseline',
+            'seed': 0,
+            'split': 'val',
+            'state': 'completed',
+            'metrics': {'bacc': 0.92, 'macro_f1': 0.90},
+            'files': [{'name': 'predictions.csv', 'sha256': hashlib.sha256(preds).hexdigest()}],
+        })
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'colab-no-rem-id'
+        cfg['seeds'] = [0]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit']['command'] = [
+            '{python}', 'audit_split.py', '--output', '{output}', '--split-file', str(self.split_file),
+        ]
+        cfg['entries'] = [{
+            'id': 'baseline', 'role': 'baseline', 'description': 'omits --remote-run-id',
+            'command': [
+                '{python}', str(bridge), '--split', 'val',
+                '--split-file', str(self.split_file),
+                '--ingest-dir', str(old_ingest),
+            ],
+        }]
+        cfg_path = self.tmp / 'no-rem-cfg.json'
+        write_json(cfg_path, cfg)
+        self.assertEqual(self._run_cli('init', '--root', str(self.study_root), '--config', str(cfg_path)).returncode, 0)
+        self.assertEqual(self._run_cli('audit', '--root', str(self.study_root)).returncode, 0)
+
+        r_run = self._run_cli('run', '--root', str(self.study_root), '--entry', 'baseline', '--seed', '0')
+        self.assertEqual(r_run.returncode, 1, f'Expected failure when --remote-run-id omitted: {r_run.stdout}')
+        rec = json.loads(r_run.stdout)
+        self.assertEqual(rec['status'], 'failed')
+        run_dir = self.study_root / 'runs' / rec['run_id']
+        self.assertFalse((run_dir / 'result.json').exists(), 'result.json MUST NOT be created')
+        self.assertNotIn('baseline', load_state(self.study_root)['valid_entries'])
+
+        # (2) Matching --remote-run-id, but manifest.json omits EACH of run_id, entry_id, seed, split!
+        base_manifest = {
+            'remote_run_id': 'colab-match-007',
+            'run_id': 'r-cur-007',
+            'entry_id': 'baseline',
+            'seed': 0,
+            'split': 'val',
+            'state': 'completed',
+            'metrics': {'bacc': 0.91},
+            'files': [{'name': 'predictions.csv', 'sha256': hashlib.sha256(preds).hexdigest()}],
+        }
+        for missing_key in ('run_id', 'entry_id', 'seed', 'split'):
+            m_dir = self.tmp / f'missing_{missing_key}_ingest'
+            m_dir.mkdir()
+            (m_dir / 'predictions.csv').write_bytes(preds)
+            bad_m = dict(base_manifest)
+            bad_m.pop(missing_key)
+            write_json(m_dir / 'manifest.json', bad_m)
+            out_d = self.tmp / f'missing_{missing_key}_out'
+            r = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(bridge),
+                 '--split', 'val', '--split-file', str(self.split_file),
+                 '--output-dir', str(out_d), '--ingest-dir', str(m_dir),
+                 '--remote-run-id', 'colab-match-007',
+                 '--run-id', 'r-cur-007', '--entry', 'baseline', '--seed', '0'],
+                env={**os.environ, 'ME_TRAIN_VAL_SPLIT_SHA256': expected_tv_sha},
+                capture_output=True, text=True, encoding='utf-8',
+            )
+            self.assertEqual(r.returncode, 1, f'Missing {missing_key} must exit 1: {r.stdout}\n{r.stderr}')
+            self.assertFalse((out_d / 'result.json').exists(), f'result.json must not exist when {missing_key} missing')
 
 
 if __name__ == '__main__':

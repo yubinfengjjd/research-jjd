@@ -202,25 +202,28 @@ def _safe_rel_child(base: Path, rel_name: str) -> Path:
     return cand
 
 
-def _verify_doc_identity(doc: dict, label: str, expected: dict, require_remote_id: bool = False) -> str | None:
-    rem_id = doc.get('remote_run_id')
-    exp_rem = expected.get('remote_run_id')
-    if exp_rem is not None:
-        if require_remote_id or rem_id is not None:
-            require(rem_id == exp_rem,
-                    f'{label} 的 remote_run_id ({rem_id}) 与预期 ({exp_rem}) 不一致，拒绝导入陈旧/错配远端产物')
-    for key, alt in (('run_id', None), ('entry_id', 'entry'), ('split', None)):
+def _verify_doc_identity(doc: dict, label: str, expected: dict, *, require_all_five: bool = False) -> None:
+    str_keys = ('remote_run_id', 'run_id', 'entry_id', 'split')
+    for key in str_keys:
         exp_v = expected.get(key)
-        if not exp_v:
-            continue
-        actual_v = doc.get(key) if doc.get(key) is not None else (doc.get(alt) if alt else None)
-        if actual_v is not None:
+        if require_all_five:
+            require(isinstance(exp_v, str) and bool(exp_v.strip()), f'缺少当前调用的预期身份字段: {key}')
+        actual_v = doc.get(key)
+        if require_all_five:
+            require(isinstance(actual_v, str) and bool(actual_v.strip()),
+                    f'{label} 缺少必需的非空身份字段: {key}')
+        if actual_v is not None and exp_v is not None:
             require(str(actual_v) == str(exp_v),
-                    f'{label} 的 {key} ({actual_v}) 与预期 ({exp_v}) 不一致')
-    if expected.get('seed') is not None and doc.get('seed') is not None:
-        require(int(doc['seed']) == int(expected['seed']),
-                f'{label} 的 seed ({doc["seed"]}) 与预期 ({expected["seed"]}) 不一致')
-    return str(rem_id) if isinstance(rem_id, str) and rem_id.strip() else None
+                    f'{label} 的 {key} ({actual_v}) 与预期 ({exp_v}) 不一致，拒绝导入陈旧/错配远端产物')
+    exp_seed = expected.get('seed')
+    actual_seed = doc.get('seed')
+    if require_all_five:
+        require(isinstance(exp_seed, int) and not isinstance(exp_seed, bool), '缺少当前调用的预期 seed')
+        require(isinstance(actual_seed, int) and not isinstance(actual_seed, bool),
+                f'{label} 缺少必需的整数身份字段: seed')
+    if actual_seed is not None and exp_seed is not None:
+        require(not isinstance(actual_seed, bool) and int(actual_seed) == int(exp_seed),
+                f'{label} 的 seed ({actual_seed}) 与预期 ({exp_seed}) 不一致')
 
 
 def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path,
@@ -235,20 +238,14 @@ def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path,
     require(isinstance(manifest, dict), 'manifest.json 必须为 JSON 对象')
 
     expected = dict(expected_identity or {})
-    resolved_remote_id = _verify_doc_identity(
-        manifest, 'manifest.json', expected,
-        require_remote_id=bool(expected.get('explicit_remote_run_id')),
-    )
-    if resolved_remote_id and not expected.get('remote_run_id'):
-        expected['remote_run_id'] = resolved_remote_id
+    _verify_doc_identity(manifest, 'manifest.json', expected, require_all_five=True)
 
     for sidecar_name in ('status.json', 'result.json'):
         sidecar = ingest_dir / sidecar_name
         if sidecar.is_file():
             sdoc = read_json(sidecar)
             require(isinstance(sdoc, dict), f'{sidecar_name} 必须为 JSON 对象')
-            _verify_doc_identity(sdoc, sidecar_name, expected,
-                                 require_remote_id=bool(expected.get('explicit_remote_run_id')))
+            _verify_doc_identity(sdoc, sidecar_name, expected, require_all_five=False)
             s_state = str(sdoc.get('state') or '').strip().lower()
             if s_state and s_state != 'completed':
                 raise GateError(f'{sidecar_name} 报告远端未完成 (state={s_state})')
@@ -313,8 +310,7 @@ def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path,
             written_files.append(dest_file)
             scan_file_for_phi(dest_file)
             if dest_file.name.lower() in ('result.json', 'status.json'):
-                _verify_doc_identity(read_json(dest_file), dest_file.name, expected,
-                                     require_remote_id=bool(expected.get('explicit_remote_run_id')))
+                _verify_doc_identity(read_json(dest_file), dest_file.name, expected, require_all_five=False)
             ingested_names.append(name)
 
         metrics = manifest.get('metrics')
@@ -332,8 +328,28 @@ def ingest_drive_artifacts(ingest_dir: Path, manifest_path: Path, out_dir: Path,
         'metrics': metrics,
         'artifacts': ingested_names,
         'notes': manifest.get('notes'),
-        'remote_run_id': resolved_remote_id,
+        'remote_run_id': expected['remote_run_id'],
     }
+
+
+def _resolve_expected_remote_run_id(cli_val: str | None, remote_exec_path: Path,
+                                    run_id: str, seed: int) -> str | None:
+    if isinstance(cli_val, str) and cli_val.strip():
+        return cli_val.strip()
+    env_val = os.environ.get('ME_REMOTE_RUN_ID', '').strip()
+    if env_val:
+        return env_val
+    if remote_exec_path.is_file():
+        try:
+            prev = read_json(remote_exec_path)
+            if (isinstance(prev, dict)
+                    and isinstance(prev.get('remote_run_id'), str) and prev['remote_run_id'].strip()
+                    and prev.get('run_id') == (run_id or None)
+                    and prev.get('seed') == seed):
+                return prev['remote_run_id'].strip()
+        except Exception:
+            pass
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -356,12 +372,11 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = safe_path(args.output_dir) if args.output_dir else Path.cwd()
     out_dir.mkdir(parents=True, exist_ok=True)
-    explicit_remote_id = bool(args.remote_run_id and args.remote_run_id.strip())
-    remote_run_id = args.remote_run_id.strip() if explicit_remote_id else f'colab-{uuid.uuid4().hex[:10]}'
     remote_exec_path = out_dir / f'remote_execution_{args.seed}.json'
+    expected_remote_id = _resolve_expected_remote_run_id(args.remote_run_id, remote_exec_path, args.run_id, args.seed)
     remote_exec = {
         'provider': 'colab',
-        'remote_run_id': remote_run_id,
+        'remote_run_id': expected_remote_id,
         'run_id': args.run_id or None,
         'entry_id': args.entry or None,
         'seed': args.seed,
@@ -373,6 +388,10 @@ def main(argv: list[str] | None = None) -> int:
     write_json(remote_exec_path, remote_exec)
 
     try:
+        require(bool(expected_remote_id),
+                '导入远端产物时必须明确指定预期 remote_run_id（通过 --remote-run-id、ME_REMOTE_RUN_ID 或预登记的 remote_execution_<seed>.json）')
+        require(bool(args.run_id and args.run_id.strip()), '必须提供非空 run_id（--run-id 或 ME_RUN_ID）')
+        require(bool(args.entry and args.entry.strip()), '必须提供非空 entry_id（--entry 或 ME_ENTRY_ID/ME_ENTRY）')
         if args.split == 'val':
             require(bool(args.expect_train_val_sha256),
                     '探索模式 (--split val) 必须提供 --expect-train-val-sha256 或环境变量 ME_TRAIN_VAL_SPLIT_SHA256')
@@ -397,33 +416,31 @@ def main(argv: list[str] | None = None) -> int:
         ingested = ingest_drive_artifacts(
             ingest_dir, manifest_path, out_dir,
             expected_identity={
-                'remote_run_id': remote_run_id if explicit_remote_id else None,
-                'explicit_remote_run_id': explicit_remote_id,
-                'run_id': args.run_id or None,
-                'entry_id': args.entry or None,
+                'remote_run_id': expected_remote_id,
+                'run_id': args.run_id.strip(),
+                'entry_id': args.entry.strip(),
                 'seed': args.seed,
                 'split': args.split,
             },
         )
-        final_remote_id = remote_run_id if explicit_remote_id else (ingested.get('remote_run_id') or remote_run_id)
 
         result_payload = {
             'metrics': ingested['metrics'],
             'seed': args.seed,
-            'run_id': args.run_id or None,
-            'entry_id': args.entry or None,
-            'remote_run_id': final_remote_id,
+            'run_id': args.run_id.strip(),
+            'entry_id': args.entry.strip(),
+            'remote_run_id': expected_remote_id,
             'split': args.split,
             'train_val_split_sha256': staged_info['train_val_split_sha256'],
             'artifacts': ingested['artifacts'],
-            'notes': ingested.get('notes') or f'colab_bridge split={args.split} remote_run_id={final_remote_id}',
+            'notes': ingested.get('notes') or f'colab_bridge split={args.split} remote_run_id={expected_remote_id}',
         }
         if args.split == 'test' and staged_info['split_hash']:
             result_payload['split_hash'] = staged_info['split_hash']
         write_json(out_dir / 'result.json', result_payload)
 
         remote_exec.update({
-            'remote_run_id': final_remote_id,
+            'remote_run_id': expected_remote_id,
             'state': 'completed',
             'finished_at': timestamp(),
             'train_val_split_sha256': staged_info['train_val_split_sha256'],
@@ -443,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         })
         write_json(remote_exec_path, remote_exec)
         print(json.dumps({'ok': False, 'error': type(exc).__name__, 'message': str(exc),
-                          'remote_run_id': remote_run_id}, ensure_ascii=False))
+                          'remote_run_id': expected_remote_id}, ensure_ascii=False))
         return 1
 
 
