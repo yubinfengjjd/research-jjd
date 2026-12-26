@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>作者工作台 · 投稿草稿</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:24px;max-width:1320px;background:#f4f5ef;color:#18312d;font:15px/1.6 system-ui}
+h1,h2,h3,p{margin:0 0 12px}
+h1{font:600 28px/1.5 Georgia,serif}
+h2{font-size:19px}
+h3{font-size:16px;margin-top:16px}
+small,label{color:#47645b}
+nav,.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}
+main{display:grid;grid-template-columns:minmax(350px,1fr) minmax(0,1.12fr);gap:20px;align-items:start}
+section{padding:22px;background:#fff;border:1px solid #d8dfd7;border-radius:12px;min-width:0}
+button,input,select,textarea{font:inherit;background:white;color:inherit;border:1px solid #c1cec6;border-radius:6px;padding:7px 10px;max-width:100%}
+input:not([type=checkbox]),textarea{display:block;width:100%}
+textarea{min-height:106px}
+button{cursor:pointer;font-weight:550}
+button:hover,button:focus{border-color:#06735e;background:#e0f4eb;color:#164937}
+.primary,[aria-pressed=true]{background:#14594b;color:white;border-color:#14594b}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+article{border-top:1px solid #dde4dd;padding:12px 0;overflow-wrap:anywhere}
+article[draggable]{border-left:3px solid #83b8a4;padding-left:12px}
+summary,[draggable] strong{cursor:grab}
+pre,#status{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+pre{background:#f5f7f4;padding:12px}
+#status{position:sticky;top:0;background:#fff0d4;color:#773d11;padding:8px 14px;margin:10px 0;z-index:1}
+@media(max-width:840px){main{grid-template-columns:1fr}body{padding:12px}}
+</style>
+<header><small>SCI WRITER　 /　13　·　本机工作区</small><h1>作者工作台</h1>
+<nav><button id="units">机构</button><button id="people">作者</button><button id="paper">单篇排座</button></nav>
+<div id="status" role="status">连接中…</div>
+</header>
+<main><section id="left"></section><section id="right"></section></main>
+<script src="/desk.js"></script>
+</html>

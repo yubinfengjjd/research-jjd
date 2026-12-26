@@ -1,6 +1,6 @@
 # 工具接口
 
-脚本仅用 Python 标准库；从本技能目录执行下例，用环境配置的真实 Python 替换 `python`。每个命令支持 `--help`。过程记录由调用者保存，不写进干净材料目录，不覆盖已有记录。
+submission_guard 仅用 Python 标准库；从本技能目录执行下例，用环境配置的真实 Python 替换 `python`。每个命令支持 `--help`。过程记录由调用者保存，不写进干净材料目录，不覆盖已有记录。
 
 ```text
 python scripts/submission_guard.py snapshot SOURCE.docx
@@ -77,6 +77,21 @@ TITLE_CHECK示例（合成数据，不代表真实期刊核验或作者选择）
 - 保留原标题时mode=retain并填写理由，完整题名必须与原标题相符。新题名选择使用author_selected或delegated，填写真实by/evidence来源；推荐本身不算选择。候选、中英语义与科学依据另存审阅记录，不由本脚本判断。`supplied_official`同原接口记录版本/来源及未在线核实的局限，unavailable产生待核项。
 - 不支持的文件类型、无法定位的字段/段落和含未解决修订的题名须如实记录失败；必要时用适用文档工具补做有定位的人工检查，保留原失败和独立证据，不能修改脚本或重写输入伪造PASS。PDF等导出物还须核对实际渲染题名；脚本没有PDF题名解析能力。
 - 此检查仅覆盖显式声明的位置和规则、记录完整性；仍须通读其他标题出现位置、核对稿件科学范围、实际作者选择及当前官方条款。过程输入/回执不放进干净投稿包。
+
+## 本机作者工作台
+
+从技能目录运行。将占位符替换为仓库和技能目录以外的私密路径。开发测试只显式使用隔离合成数据，发现测试同样隔离。
+
+```text
+python scripts/author_desk.py serve --registry REGISTRY.json --paper PAPER.json --source SOURCE.docx --out PRIVATE_DIR
+```
+
+- 仅监听 127.0.0.1 随机端口并自动打开浏览器，可加 `--no-browser` 后自行打开终端地址。Ctrl+C 停止服务。主库和排座单分别保存。遇到文件变化先保留未保存内容再刷新。
+- 起点依次取指定单篇所在目录、源稿所在目录、稿件工作目录。主库优先 `--registry`，再查 `MEDPAPER_AUTHOR_REGISTRY` 指向的文件，最后从起点逐级向上找首个 `orca-research-company-config/shared/private-data/authors_registry.json`。单篇默认起点内 `paper_authors.json`，版本根默认单篇旁的 `author_drafts/`。从技能或公开仓根无参启动不会在其中默认保存排座或导出，请指定私密单篇或私密源稿。无库时用显式私密路径创建。
+- UTF-8 主库 `authors_registry.json` 含整数 schema_version 1 和 affiliations[]、authors[]、grants[]。机构用 affiliation_id、name_en、department、hospital、university、city、province、postal_code、country、aliases_zh[]、notes。作者用 author_id、first_name、middle_name、last_name、name_zh、degrees[]、email、orcid、default_affiliation_ids[]、initials_override、notes。稳定 ID 为非空字符串，邮编为字符串，未知可选值用空串或空数组，基金数组可空。扩展字段保留。微信每次一人，分行粘贴姓名、邮箱、ORCID、单位全称或别名，逐项修正后确认保存。未绑定允许建档并列待办。
+- UTF-8 单篇含 manuscript_title、short_title、blind_mode（single_blind 或 double_blind）、journal_preset 对象（affiliation_style 用 numeric 或 alpha，name_style 用 full 或 initials，hide_single_affiliation 为布尔）、contribution_style（credit_list、narrative 或 both）及有序 authors[]。每项含 author_id、布尔 co_first、corresponding。可用有序字符串数组 affiliations_override、contribution_roles_override 覆写，空数组明确清空，移除键恢复默认。按作者及所选机构顺序首次分配上标，拖动后重算。仅共用唯一机构可隐藏编号。缩写冲突回退全名，同名需核对。
+- 按当前预览新建版本。要求正文首个可见段与登记题名相符。处理可识别的连续署名、机构、工具标记段及声明占位行，文末写入草稿声明。作者段内字段、摘要前未知段落、自由文本声明等需在另存副本中人工厘清。双盲仅处理主稿，清理核心属性并筛查已知身份。图像、未登记身份、缩写、自引、隐含线索、附件和元数据仍需人工核查。失败保留私密过程文件，不得投递。
+- `private/` 含源稿副本、baseline.json、compare.json、paper_authors_resolved.json、Portal_QuickCopy.md、Portal_QuickCopy.csv 和 WeChat.txt。冻结记录含解析所用作者、单位、建议、待核项及源稿与材料 SHA-256。`materials/` 仅含 Manuscript.docx、Title_Page.docx 和 Cover_Letter_Snippet.md 草稿，后两者含身份，双盲时另交或排除。禁止整目录打包。流水线将版本根放在本轮过程区，核实后按需选入干净交付区，另行执行原有 titles、assess、package 和 Word/Refresh 核验。
 
 ## 流水线状态辅助
 

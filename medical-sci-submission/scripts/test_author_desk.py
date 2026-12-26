@@ -1,0 +1,284 @@
+"""Anonymous fixtures only. No discovery against the real project tree."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def citation(paragraph):
+    for op in ("begin", "separate", "end"):
+        node = OxmlElement("w:fldChar")
+        node.set(qn("w:fldCharType"), op)
+        paragraph.add_run()._r.append(node)
+        if op == "begin":
+            instruction = OxmlElement("w:instrText")
+            instruction.text = (' ADDIN ZOTERO_ITEM CSL_CITATION '
+                                '{"citationItems":[{"id":1,"uris":["https://example.test/item"]}]}')
+            paragraph.add_run()._r.append(instruction)
+        if op == "separate":
+            paragraph.add_run("[1]")
+
+
+class Desk(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / "source.docx"
+        self.out = self.root / "versions"
+        self.registry = dict(schema_version=1, grants=[], affiliations=[
+            dict(affiliation_id="z", name_en="Synthetic Unit", postal_code="001")],
+            authors=[dict(author_id="x", first_name="Fixture", last_name="Xzero",
+                          email="x@example.test", default_affiliation_ids=["z"])])
+        self.paper = dict(manuscript_title="Synthetic study", short_title="Study",
+                          blind_mode="single_blind", contribution_style="both",
+                          journal_preset=dict(affiliation_style="numeric", name_style="full",
+                                              hide_single_affiliation=False),
+                          authors=[dict(author_id="x", corresponding=True, co_first=False)])
+        self.doc = Document()
+        self.doc.add_paragraph("Synthetic study")
+        self.byline = self.doc.add_paragraph("Fixture Xzero")
+        self.doc.add_paragraph("Synthetic Unit")
+        self.doc.add_paragraph("Abstract")
+        citation(self.doc.add_paragraph("Body 42 "))
+
+    def generate(self):
+        import author_desk
+        return author_desk.generate(self.registry, self.paper, self.source, self.out)
+
+    def test_field_overlap_blocks(self):
+        citation(self.byline)
+        self.doc.save(self.source)
+        original = self.source.read_bytes()
+        with self.assertRaisesRegex(ValueError, "field"):
+            self.generate()
+        self.assertEqual(original, self.source.read_bytes())
+        self.assertFalse(list(self.out.glob("*/materials")))
+
+    def test_blind_residual(self):
+        self.paper["blind_mode"] = "double_blind"
+        self.doc.sections[0].header.paragraphs[0].text = "x@example.test"
+        self.doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.generate()
+
+    def test_history_pending(self):
+        self.doc.save(self.source)
+        first = self.generate() / "private/paper_authors_resolved.json"
+        original = first.read_bytes()
+        self.registry["authors"][0]["email"] = "second@example.test"
+        second = self.generate() / "private/paper_authors_resolved.json"
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.read_bytes(), original)
+        self.assertIn(b"x@example.test", original)
+        self.assertIn(b"second@example.test", second.read_bytes())
+        self.assertIs(json.loads(original)["draft_pending_author_confirmation"], True)
+
+    def test_single_double_and_update(self):
+        import submission_guard as guard
+        from zipfile import ZipFile
+        self.doc.core_properties.author = "Fixture Xzero"
+        self.doc.core_properties.last_modified_by = "Fixture Xzero"
+        self.doc.add_paragraph("Funding: [pending]")
+        self.doc.save(self.source)
+        baseline = guard.snapshot(self.source)
+        single = self.generate()
+        for file in ("Cover_Letter_Snippet.md", "Title_Page.docx", "Manuscript.docx"):
+            self.assertTrue((single / "materials" / file).is_file())
+        for file in ("Portal_QuickCopy.md", "Portal_QuickCopy.csv", "WeChat.txt", "compare.json"):
+            self.assertTrue((single / "private" / file).is_file())
+        self.source = single / "materials/Manuscript.docx"
+        self.assertTrue(guard.compare(baseline, single / "private/source.docx", self.source)["ok"])
+        self.assertIn("superscript", Document(self.source).element.xml)
+        second = self.generate() / "materials/Manuscript.docx"
+        paragraphs = [x.text for x in Document(second).paragraphs]
+        self.assertEqual(1, paragraphs.count("Author Contributions"))
+        self.assertEqual(1, paragraphs.count("Funding"))
+        self.assertIn("Body 42 [1]", paragraphs)
+        self.paper["blind_mode"] = "double_blind"
+        blind = self.generate() / "materials/Manuscript.docx"
+        with ZipFile(blind) as z:
+            for name in z.namelist():
+                if name.endswith(".xml"):
+                    for token in (b"Xzero", b"Synthetic Unit", b"x@example.test"):
+                        self.assertNotIn(token, z.read(name))
+        self.assertEqual(guard.snapshot(blind)["parts"], baseline["parts"])
+
+    def test_unrecognized_front_matter(self):
+        self.byline.text = "Unlisted contributor"
+        self.doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "author block"):
+            self.generate()
+
+    def test_manual_declaration_preserved(self):
+        self.doc.add_paragraph("Funding: original statement")
+        self.doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "declaration"):
+            self.generate()
+
+    def test_cross_paragraph_field(self):
+        begin = self.byline.insert_paragraph_before()
+        citation(begin)
+        begin.runs[-2].text = ""
+        end = begin._p[-1]
+        self.doc.paragraphs[3]._p.append(end)
+        self.doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "field"):
+            self.generate()
+
+    def test_changed_source(self):
+        from unittest.mock import patch
+        import submission_guard
+        self.doc.save(self.source)
+        compare = submission_guard.compare
+
+        def changed(snapshot, source, candidate):
+            self.doc.add_paragraph("Concurrent synthetic edit")
+            self.doc.save(source)
+            return compare(snapshot, source, candidate)
+
+        with patch.object(submission_guard, "compare", changed):
+            with self.assertRaisesRegex(ValueError, "Source"):
+                self.generate()
+        self.assertFalse(list(self.out.glob("*/materials")))
+
+    def test_order_roles_and_overrides(self):
+        from author_model import resolve, ROLES, marker
+        self.assertEqual(len(set(ROLES)), 14)
+        self.assertEqual(marker(27, "alpha"), "aa")
+        self.registry["affiliations"].append(dict(affiliation_id="y", name_en="Synthetic Other"))
+        for key in ("Xone", "Xtwo", "Xthree"):
+            self.registry["authors"].append(dict(author_id=key, first_name="Fixture",
+                                                last_name=key, default_affiliation_ids=["y", "z"]))
+            self.paper["authors"].append(dict(author_id=key, co_first=False, corresponding=False))
+        self.paper["journal_preset"].update(name_style="initials", affiliation_style="alpha")
+        data = resolve(self.registry, self.paper)
+        self.assertEqual([a["marks"] for a in data["authors"]], ["a,*", "b,a", "b,a", "b,a"])
+        self.assertEqual(data["authors"][0]["display"], "Fixture Xzero")
+        for row, role in zip(data["authors"], ["Methodology", "Validation", "Visualization", "Resources"]):
+            self.assertIn(role, row["roles"])
+            self.assertEqual(set(row["icmje"].values()), {"pending"})
+            self.assertEqual(len(row["icmje"]), 4)
+        self.paper["authors"].reverse()
+        self.paper["authors"][1].update(co_first=True, corresponding=True)
+        self.paper["authors"][2].update(affiliations_override=["z"], contribution_roles_override=["Software"])
+        data = resolve(self.registry, self.paper)
+        self.assertEqual(data["authors"][0]["marks"], "a,b")
+        self.assertIn("Supervision", data["authors"][1]["roles"])
+        self.assertIn("Formal analysis", data["authors"][1]["roles"])
+        self.assertEqual(data["authors"][2]["marks"], "b")
+        self.assertEqual(data["authors"][2]["roles"], ["Software"])
+        with self.assertRaises(ValueError):
+            self.paper["authors"][2]["contribution_roles_override"] = ["Approved"]
+            resolve(self.registry, self.paper)
+
+    def test_unbound_and_shared(self):
+        from author_model import resolve
+        self.paper["journal_preset"]["hide_single_affiliation"] = True
+        person = self.registry["authors"][0]
+        person["initials_override"] = "XZ"
+        data = resolve(self.registry, self.paper)
+        self.assertEqual(data["authors"][0]["marks"], "*")
+        self.assertIn("XZ", data["credit_list"])
+        person["default_affiliation_ids"] = []
+        self.assertIn("x · affiliation", resolve(self.registry, self.paper)["todo"])
+        self.registry["affiliations"][0]["postal_code"] = 1
+        with self.assertRaises(ValueError):
+            resolve(self.registry, self.paper)
+
+    def test_discovery_isolated(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        from author_desk import SHARED, discover
+        shared = self.root / SHARED
+        shared.parent.mkdir(parents=True)
+        shared.write_text("{}")
+        project = self.root / "project"
+        project.mkdir()
+        args = Namespace(paper=None, source=None, registry=None, out=None)
+        with patch.dict("os.environ", {"MEDPAPER_AUTHOR_REGISTRY": ""}):
+            registry, paper, out = discover(args, project)
+            self.assertEqual(registry, shared)
+            self.assertEqual(paper, project / "paper_authors.json")
+            self.assertEqual(out.parent, project)
+        env_file = self.root / "env.json"
+        with patch.dict("os.environ", {"MEDPAPER_AUTHOR_REGISTRY": str(env_file)}):
+            self.assertEqual(discover(args, project)[0], env_file)
+            args.registry = self.root / "explicit.json"
+            self.assertEqual(discover(args, project)[0], args.registry)
+            args.paper = self.root / "medical-sci-submission/paper.json"
+            with self.assertRaises(ValueError):
+                discover(args, project)
+
+    def test_http_round_trip(self):
+        from argparse import Namespace
+        from http.client import HTTPConnection
+        import threading
+        from author_desk import server
+        args = Namespace(registry=self.root / "registry.json", paper=self.root / "paper.json",
+                         source=self.source, out=self.out)
+        self.doc.save(self.source)
+        with server(args) as http:
+            thread = threading.Thread(target=http.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(http.server_address[0], "127.0.0.1")
+                conn = HTTPConnection(*http.server_address, timeout=10)
+                origin = f"http://127.0.0.1:{http.server_port}"
+
+                def post(action, expected=200, site=origin, **body):
+                    conn.request("POST", "/" + action, json.dumps(body),
+                                 {"Origin": site, "Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    result = json.loads(response.read())
+                    self.assertEqual(response.status, expected, result)
+                    return result
+
+                post("state", 403, "https://example.test")
+                state = post("state")
+                self.registry["extension"] = {"keep": True}
+                self.registry["affiliations"][0]["aliases_zh"] = ["合成机构"]
+                saved = post("registry", registry=self.registry, revisions=state["revisions"])
+                self.assertEqual(saved["registry"], self.registry)
+                post("registry", 400, registry=self.registry, revisions=state["revisions"])
+                draft = post("parse", revisions=saved["revisions"],
+                             text="Fixture Xzero\nx@example.test\n0000-0000-0000-0000\n合成机构")
+                self.assertEqual(draft["default_affiliation_ids"], ["z"])
+                self.assertEqual(draft["email"], "x@example.test")
+                self.assertEqual(draft["orcid"], "0000-0000-0000-0000")
+                self.assertEqual(draft["last_name"], "Xzero")
+                self.paper["journal_preset"]["extra"] = 3
+                current = post("paper", revisions=saved["revisions"], paper=self.paper)
+                self.assertEqual(post("state")["paper"], self.paper)
+                for action in ("preview", "generate"):
+                    response = post(action, revisions=current["revisions"], paper=self.paper)
+                    self.assertIn("header" if action == "preview" else "version", response)
+                self.assertEqual(json.loads(args.registry.read_bytes()), self.registry)
+                conn.close()
+            finally:
+                http.shutdown()
+                thread.join()
+
+    def test_double_blind_unknown_contact(self):
+        self.paper["blind_mode"] = "double_blind"
+        self.doc.sections[0].footer.paragraphs[0].text = "third@example.test"
+        self.doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.generate()
+
+    def test_reject_invalid_seats(self):
+        from author_model import resolve
+        seat = self.paper["authors"][0]
+        for extra in ({"co_first": 1}, {"author_id": ""}, {"affiliations_override": ["missing"]},
+                      {"contribution_roles_override": "Software"}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                resolve(self.registry, dict(self.paper, authors=[{**seat, **extra}]))
+        with self.assertRaises(ValueError):
+            resolve(self.registry, dict(self.paper, authors=[seat, seat]))
