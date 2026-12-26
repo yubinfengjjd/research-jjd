@@ -80,17 +80,18 @@ TITLE_CHECK示例（合成数据，不代表真实期刊核验或作者选择）
 
 ## 本机作者工作台
 
-从技能目录运行。将占位符替换为仓库和技能目录以外的私密路径。开发测试只显式使用隔离合成数据，发现测试同样隔离。
+第 13 步由 SCI-Writer 默认主动启动本地网页排座台。从技能目录运行，将主库指向获准使用的私密文件，源稿、单篇排座单和输出均用公开仓及技能目录之外的私密绝对路径。按下例将 PAPER.json 替换为该篇的 paper_authors.json，首次使用可尚不存在。开发测试只显式使用隔离合成数据，发现测试同样隔离。
 
 ```text
 python scripts/author_desk.py serve --registry REGISTRY.json --paper PAPER.json --source SOURCE.docx --out PRIVATE_DIR
 ```
 
+- 网页默认进入“单篇排座”。鼠标选人、拖拽排序、绑定单位、勾选共一和通讯，核对贡献建议后点击“保存排座单”生成 paper_authors.json。禁止在聊天中要求用户手打名单或按编号排座。缺资料可进入机构库或作者库补录。排座和批量建档不替代逐人确认。
 - 仅监听 127.0.0.1 随机端口并自动打开浏览器，可加 `--no-browser` 后自行打开终端地址。Ctrl+C 停止服务。主库和排座单分别保存。遇到文件变化先保留未保存内容再刷新。
 - 起点依次取指定单篇所在目录、源稿所在目录、稿件工作目录。主库优先 `--registry`，再查 `MEDPAPER_AUTHOR_REGISTRY` 指向的文件，最后从起点逐级向上找首个 `orca-research-company-config/shared/private-data/authors_registry.json`。单篇默认起点内 `paper_authors.json`，版本根默认单篇旁的 `author_drafts/`。从技能或公开仓根无参启动不会在其中默认保存排座或导出，请指定私密单篇或私密源稿。无库时用显式私密路径创建。
-- UTF-8 主库 `authors_registry.json` 含整数 schema_version 1 和 affiliations[]、authors[]、grants[]。机构用 affiliation_id、name_en、department、hospital、university、city、province、postal_code、country、aliases_zh[]、notes。作者用 author_id、first_name、middle_name、last_name、name_zh、degrees[]、email、orcid、default_affiliation_ids[]、initials_override、notes。稳定 ID 为非空字符串，邮编为字符串，未知可选值用空串或空数组，基金数组可空。扩展字段保留。微信每次一人，分行粘贴姓名、邮箱、ORCID、单位全称或别名，逐项修正后确认保存。未绑定允许建档并列待办。
+- UTF-8 主库 `authors_registry.json` 含整数 schema_version 1 和 affiliations[]、authors[]、grants[]。机构用 affiliation_id、name_en、department、hospital、university、city、province、postal_code、country、aliases_zh[]、notes。作者用 author_id、first_name、middle_name、last_name、name_zh、degrees[]、email、orcid、default_affiliation_ids[]、initials_override、notes。稳定 ID 为非空字符串，邮编为字符串，未知可选值用空串或空数组，基金数组可空。扩展字段保留。微信粘贴支持单人和多人。每人以姓名起行，邮箱可同行或另起一行，随后列 ORCID 和已登记的单位全称或别名。多人建议用空行分组，连续输入时每人须有邮箱。点击“逐人解析预览”，逐条修正并勾选核对后一次确认入库。歧义时拆开或修正原文再解析，勿将机构填作姓名。未绑定允许建档并列待办。
 - UTF-8 单篇含 manuscript_title、short_title、blind_mode（single_blind 或 double_blind）、journal_preset 对象（affiliation_style 用 numeric 或 alpha，name_style 用 full 或 initials，hide_single_affiliation 为布尔）、contribution_style（credit_list、narrative 或 both）及有序 authors[]。每项含 author_id、布尔 co_first、corresponding。可用有序字符串数组 affiliations_override、contribution_roles_override 覆写，空数组明确清空，移除键恢复默认。按作者及所选机构顺序首次分配上标，拖动后重算。仅共用唯一机构可隐藏编号。缩写冲突回退全名，同名需核对。
-- 按当前预览新建版本。要求正文首个可见段与登记题名相符。处理可识别的连续署名、机构、工具标记段及声明占位行，文末写入草稿声明。作者段内字段、摘要前未知段落、自由文本声明等需在另存副本中人工厘清。双盲仅处理主稿，清理核心属性并筛查已知身份。图像、未登记身份、缩写、自引、隐含线索、附件和元数据仍需人工核查。失败保留私密过程文件，不得投递。
+- 按当前预览新建版本。要求正文首个可见段与登记题名相符。核对题名后至摘要或引言之间的署名边界，支持行内摘要。仅处理明确署名、声明占位行及与上版冻结文本和位置一致的生成块。复用导出稿须保留同版 materials 与 private 目录。署名或声明手改、额外同样式段、快照缺失或无法判定时停止生成，先保留修改并在另一副本人工核对。作者段内字段、摘要前未知段落、自由文本声明等需在另存副本中人工厘清。双盲仅处理主稿，清理核心属性，跨正文、页眉页脚等筛查全库已知完整姓名、联系方式、单位全称、别名、医院和大学。图像、未登记身份、缩写、自引、隐含线索、附件和元数据仍需人工核查。失败保留私密过程文件，不得投递。
 - `private/` 含源稿副本、baseline.json、compare.json、paper_authors_resolved.json、Portal_QuickCopy.md、Portal_QuickCopy.csv 和 WeChat.txt。冻结记录含解析所用作者、单位、建议、待核项及源稿与材料 SHA-256。`materials/` 仅含 Manuscript.docx、Title_Page.docx 和 Cover_Letter_Snippet.md 草稿，后两者含身份，双盲时另交或排除。禁止整目录打包。流水线将版本根放在本轮过程区，核实后按需选入干净交付区，另行执行原有 titles、assess、package 和 Word/Refresh 核验。
 
 ## 流水线状态辅助

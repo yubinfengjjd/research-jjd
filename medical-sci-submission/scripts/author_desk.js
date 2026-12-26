@@ -78,11 +78,8 @@ function registryView(people) {
   const rows = state.registry[key], title = people ? "作者" : "机构";
   const save = values => saveRegistry({...state.registry, [key]:values});
   const form = add(left, "div");
-  function edit(item = {}, existing = false) {
-    const draft = structuredClone(item);
-    form.replaceChildren();
-    add(form, "h2", (existing ? "编辑" : "新增") + title);
-    const fields = group(form, "grid");
+  function editor(parent, draft, existing = false) {
+    const fields = group(parent, "grid");
     draft[id] ??= crypto.randomUUID();
     input(fields, "稳定 ID", draft, id).readOnly = existing;
     for (const [k, label] of Object.entries(people ? personFields : unitFields)) {
@@ -91,7 +88,7 @@ function registryView(people) {
     }
     if (people) {
       draft.default_affiliation_ids ??= [];
-      const box = add(form, "div");
+      const box = add(parent, "div");
       function bind(ids) {
         draft.default_affiliation_ids = ids;
         box.replaceChildren();
@@ -100,6 +97,12 @@ function registryView(people) {
       }
       bind(draft.default_affiliation_ids);
     }
+  }
+  function edit(item = {}, existing = false) {
+    const draft = structuredClone(item);
+    form.replaceChildren();
+    add(form, "h2", (existing ? "编辑" : "新增") + title);
+    editor(form, draft, existing);
     const bar = group(form);
     button(bar, "确认保存" + title, () => save(existing ?
       rows.map(x => x[id] === draft[id] ? draft : x) : [...rows, draft]), true);
@@ -107,13 +110,39 @@ function registryView(people) {
   }
   edit();
   if (people) {
-    add(left, "h3", "微信粘贴 · 每次一人");
+    add(left, "h3", "微信粘贴 · 单人或多人");
     const paste = add(left, "textarea");
-    paste.placeholder = "中英文姓名、邮箱、ORCID、机构或别名分行填写";
-    button(left, "解析到上方预览", async () => {
-      edit(await api("parse", {text:paste.value}));
-      message("请对照原文修正姓名与单位，确认保存后才入库");
+    paste.placeholder = "每人以姓名开头，接邮箱、ORCID、已登记单位。多人建议用空行分隔。";
+    const batch = add(left, "div");
+    let generation = 0;
+    paste.oninput = () => {
+      generation++;
+      batch.replaceChildren();
+    };
+    button(left, "逐人解析预览", async () => {
+      const request = ++generation;
+      batch.replaceChildren();
+      const drafts = await api("parse-batch", {text:paste.value});
+      if (request !== generation || !batch.isConnected) return;
+      message("尚未入库 · 请对照原文逐人核对姓名、联系方式和单位");
+      const checks = drafts.map((draft, i) => {
+        const card = add(batch, "article");
+        add(card, "h3", "待核作者 " + (i + 1) + " / " + drafts.length);
+        editor(card, draft);
+        const check = add(add(card, "label", "已核对本条建档信息"), "input");
+        check.type = "checkbox";
+        card.oninput = event => { if (event.target !== check) check.checked = false; };
+        card.addEventListener("click", event => {
+          if (event.target.closest("button")) check.checked = false;
+        }, true);
+        return check;
+      });
+      button(batch, "确认批量入库（" + drafts.length + " 人）", () => {
+        if (!checks.every(check => check.checked)) return message("请先逐人核对建档信息");
+        return save([...rows, ...drafts]);
+      }, true);
     });
+    left.append(batch);
   } else {
     add(left, "h3", "统一国家后缀");
     add(left, "p", "按各机构国家字段追加，已含该后缀的跳过。请检查同义名称。");
@@ -181,6 +210,10 @@ async function refresh() {
 }
 function paperView() {
   add(left, "h2", "单篇排座");
+  add(left, "p", "选择作者，拖动排序，绑定单位，勾选共一和通讯。核对右侧贡献建议后保存排座单。");
+  if (!state.registry.authors.length) {
+    button(left, "前往作者库建档或粘贴", () => show("people"));
+  }
   input(left, "题名", paper, "manuscript_title", refresh);
   input(left, "短题名", paper, "short_title", refresh);
   const options = group(left), preset = paper.journal_preset;
@@ -270,5 +303,5 @@ for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(
 api("state").then(data => {
   state = data;
   paper = structuredClone(state.paper);
-  show("units");
+  show("paper");
 });

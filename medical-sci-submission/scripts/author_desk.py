@@ -9,7 +9,7 @@ import threading
 from uuid import uuid4
 import webbrowser
 
-from author_model import DEFAULT_PAPER, ROLES, parse_paste, require, resolve, validate_registry
+from author_model import DEFAULT_PAPER, ROLES, parse_batch, parse_paste, require, resolve, validate_registry
 from author_package import REVIEW, dump, generate, preview, private_path
 
 SHARED = "orca-research-company-config/shared/private-data/authors_registry.json"
@@ -59,6 +59,8 @@ class Desk:
                 return state
             require(state["revisions"] == body["revisions"], "Files changed. Reload before editing")
             registry = state["registry"]
+            if action == "/parse-batch":
+                return parse_batch(body["text"], registry)
             if action == "/parse":
                 return parse_paste(body["text"], registry)
             if action == "/registry":

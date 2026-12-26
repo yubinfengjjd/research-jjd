@@ -69,6 +69,102 @@ class Desk(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             self.generate()
 
+    def test_old_byline_inline_abstract(self):
+        self.registry["authors"].append(dict(author_id="old", first_name="Fixture", last_name="Old"))
+        self.registry["affiliations"].append(dict(affiliation_id="old", name_en="Legacy Test Centre"))
+        self.byline.text = "Fixture Old"
+        self.doc.paragraphs[2].text = "Legacy Test Centre"
+        self.doc.paragraphs[3].text = "Abstract: Body"
+        self.doc.save(self.source)
+        for mode in ("single_blind", "double_blind"):
+            self.paper["blind_mode"] = mode
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "author block"):
+                self.generate()
+        self.assertFalse(list(self.out.glob("*/materials")))
+
+    def test_registry_wide_identity_check(self):
+        self.paper["blind_mode"] = "double_blind"
+        self.registry["affiliations"][0].update(aliases_zh=["合成甲院"], hospital="Synthetic Hospital")
+        self.registry["authors"].append(dict(author_id="old", first_name="Fixture", last_name="Old"))
+        section = self.doc.sections[0]
+        for p, text in [(section.header.paragraphs[0], "合成甲院"),
+                        (section.footer.paragraphs[0], "Synthetic Hospital"),
+                        (self.doc.add_paragraph(), "Fixture Old")]:
+            p.add_run(text[:2])
+            p.add_run(text[2:])
+            self.doc.save(self.source)
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "identity"):
+                self.generate()
+            p.clear()
+        self.assertFalse(list(self.out.glob("*/materials")))
+
+    def test_manual_changes_to_generated_blocks(self):
+        self.doc.save(self.source)
+        first = self.generate()
+        self.source = first / "materials/Manuscript.docx"
+        original = self.source.read_bytes()
+        for change in ("funding", "extra", "byline"):
+            self.source.write_bytes(original)
+            doc = Document(self.source)
+            if change == "funding":
+                pos = [p.text for p in doc.paragraphs].index("Funding")
+                doc.paragraphs[pos + 1].text = "Manually confirmed funding"
+            elif change == "extra":
+                doc.add_paragraph("Keep this paragraph", "Author Desk Declaration")
+            else:
+                doc.paragraphs[1].text = "Edited byline"
+            doc.save(self.source)
+            edited = self.source.read_bytes()
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Manual review"):
+                self.generate()
+            self.assertEqual(self.source.read_bytes(), edited)
+        self.assertEqual(list(self.out.glob("*/materials")), [first / "materials"])
+
+    def test_detached_marked_copy_needs_review(self):
+        self.doc.save(self.source)
+        first = self.generate()
+        self.source = self.root / "detached.docx"
+        self.source.write_bytes((first / "materials/Manuscript.docx").read_bytes())
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            self.generate()
+        self.assertEqual(list(self.out.glob("*/materials")), [first / "materials"])
+
+    def test_clean_inline_abstract(self):
+        self.doc.paragraphs[3].text = "摘要：正文"
+        self.doc.save(self.source)
+        for mode in ("single_blind", "double_blind"):
+            self.paper["blind_mode"] = mode
+            draft = Document(self.generate() / "materials/Manuscript.docx")
+            self.assertIn("摘要：正文", [p.text for p in draft.paragraphs])
+            self.assertIn("Body 42 [1]", [p.text for p in draft.paragraphs])
+
+    def test_alias_is_not_name(self):
+        from author_model import parse_paste
+        self.registry["affiliations"][0]["aliases_zh"] = ["合成机构"]
+        text = "Fixture Xzero\nx@example.test\n0000-0000-0000-0000\n合成机构"
+        for name in ("", "合成甲"):
+            result = parse_paste(text + ("\n姓名：" + name if name else ""), self.registry)
+            self.assertEqual(result.get("name_zh", ""), name)
+            self.assertEqual(result["default_affiliation_ids"], ["z"])
+
+    def test_batch_paste(self):
+        from author_model import parse_batch
+        self.registry["affiliations"][0]["aliases_zh"] = ["合成甲院"]
+        self.registry["affiliations"].append(dict(affiliation_id="b", name_en="Other Unit"))
+        for sep in ("\n", "\n\n"):
+            for gap in (" ", "\n"):
+                text = f"Fixture Alpha{gap}a@example.test\n合成甲院{sep}Fixture Beta{gap}b@example.test\nOther Unit"
+                people = parse_batch(text, self.registry)
+                self.assertEqual([(x["last_name"], x["email"], x["default_affiliation_ids"])
+                                  for x in people], [("Alpha", "a@example.test", ["z"]),
+                                                     ("Beta", "b@example.test", ["b"])])
+        for text in ("Fixture Alpha\na@example.test\n合成乙",
+                     "Fixture Alpha\na@example.test\nb@example.test",
+                     "Unknown Hospital\nx@example.test", "合成甲院\nx@example.test",
+                     "Fixture Alpha\nFixture Beta\na@example.test", "未登记医院\na@example.test"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_batch(text, self.registry)
+
     def test_history_pending(self):
         self.doc.save(self.source)
         first = self.generate() / "private/paper_authors_resolved.json"
@@ -254,6 +350,19 @@ class Desk(unittest.TestCase):
                 self.assertEqual(draft["email"], "x@example.test")
                 self.assertEqual(draft["orcid"], "0000-0000-0000-0000")
                 self.assertEqual(draft["last_name"], "Xzero")
+                self.assertFalse(draft.get("name_zh"))
+                text = "合成乙\nb@example.test\n合成机构\n合成丙\nc@example.test"
+                post("parse", 400, revisions=saved["revisions"], text=text)
+                batch = post("parse-batch", revisions=saved["revisions"], text=text)
+                self.assertEqual([p["default_affiliation_ids"] for p in batch], [["z"], []])
+                self.assertEqual(json.loads(args.registry.read_bytes()), self.registry)
+                for i, person in enumerate(batch):
+                    person["author_id"] = f"fixture-{i}"
+                self.registry["authors"].extend(batch)
+                post("registry", 400, registry=dict(self.registry, authors=batch + batch),
+                     revisions=saved["revisions"])
+                self.assertEqual(len(json.loads(args.registry.read_bytes())["authors"]), 1)
+                saved = post("registry", registry=self.registry, revisions=saved["revisions"])
                 self.paper["journal_preset"]["extra"] = 3
                 current = post("paper", revisions=saved["revisions"], paper=self.paper)
                 self.assertEqual(post("state")["paper"], self.paper)

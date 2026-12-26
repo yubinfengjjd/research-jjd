@@ -158,28 +158,82 @@ def resolve(registry, paper):
                 draft_pending_author_confirmation=True)
 
 
-def parse_paste(text, registry):
-    """Extract candidates only. The original input stays visible for correction."""
+EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
+ORCID = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dXx]")
+AMBIGUOUS = "无法确定每人的姓名、邮箱或单位，请按每人一组用空行拆开，修正后重新解析。"
+
+
+def parse_batch(text, registry):
+    """Read name-led records. Never pool identifiers or affiliations across people."""
     _, units = validate_registry(registry)
-    person = {"default_affiliation_ids": []}
-    for key, pattern in [("email", r"[\w.+-]+@[\w.-]+\.\w+"),
-                         ("orcid", r"\d{4}-\d{4}-\d{4}-\d{3}[\dXx]"),
-                         ("name_zh", r"(?m)^(?:姓名\s*[:：]?\s*)?([\u4e00-\u9fff]{2,6})(?=\s|$)")]:
-        match = re.search(pattern, text)
-        if match:
-            person[key] = match.groups()[0] if match.groups() else match.group()
-    matches = []
+    lookup = {}
     for uid, unit in units.items():
-        offsets = [text.casefold().find(x.casefold()) for x in [unit["name_en"], *unit.get("aliases_zh", [])]]
-        if any(x >= 0 for x in offsets):
-            matches.append((min(x for x in offsets if x >= 0), uid))
-    person["default_affiliation_ids"] = [uid for _, uid in sorted(matches)]
-    for line in text.splitlines():
-        line = re.sub(r"^(英文名|姓名|Name)\s*[:：]?\s*", "", line.strip(), flags=re.I)
-        if re.fullmatch(r"[A-Za-z.'-]+(?: +[A-Za-z.'-]+){1,4}", line):
-            if any(line.casefold() in u["name_en"].casefold() for u in units.values()):
-                continue
-            first, *middle, last = line.split()
-            person.update(first_name=first, middle_name=" ".join(middle), last_name=last)
-            break
-    return person
+        for label in [unit["name_en"], *unit.get("aliases_zh", [])]:
+            lookup.setdefault(label.strip().casefold(), set()).add(uid)
+    labels = sorted(lookup, key=len, reverse=True)
+    pattern = re.compile("|".join(map(re.escape, labels)), re.I) if labels else None
+    result = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        start = len(result)
+        person = None
+        for raw in block.splitlines():
+            line = raw.strip()
+            contacts = {}
+            for key, regex in (("email", EMAIL), ("orcid", ORCID)):
+                hits = regex.findall(line)
+                require(len(hits) <= 1, AMBIGUOUS)
+                if hits:
+                    contacts[key] = hits[0]
+                    line = regex.sub(" ", line)
+            line = re.sub(r"(?i)https?://orcid\.org/|(?:电子邮箱|邮箱|邮件|e-?mail|orcid)\s*[:：]?", " ", line)
+            ids = []
+            if pattern:
+                for match in pattern.finditer(line):
+                    choices = lookup[match.group().casefold()]
+                    require(len(choices) == 1, AMBIGUOUS)
+                    ids.extend(choices)
+                line = pattern.sub(" ", line)
+            line = line.strip(" \t,，;；、|<>")
+            if re.match(r"^(?:单位|机构|医院|affiliation)\s*[:：]", line, re.I):
+                line = re.sub(r"^(?:单位|机构|医院|affiliation)\s*[:：]\s*", "", line, flags=re.I)
+                require(ids and not line, AMBIGUOUS)
+            explicit = re.match(r"^(?:英文名|中文名|姓名|Name)\s*[:：]?\s*", line, re.I)
+            if explicit:
+                line = line[explicit.end():].strip()
+            if line:
+                require(not re.search(r"医院|大学|学院|机构|中心|单位|研究所|科室|实验室|卫生院|附院|分院|研究院|"
+                                      r"\b(hospital|university|college|institute|unit|department|"
+                                      r"school|clinic|lab|laboratory|cent(?:er|re)|foundation)\b", line, re.I),
+                        AMBIGUOUS)
+                if re.fullmatch(r"[\u4e00-\u9fff]{2,6}", line):
+                    name = {"name_zh": line}
+                else:
+                    require(re.fullmatch(r"[A-Za-z.'-]+(?: +[A-Za-z.'-]+){1,4}", line), AMBIGUOUS)
+                    first, *middle, last = line.split()
+                    name = dict(first_name=first, middle_name=" ".join(middle), last_name=last)
+                # A second language may describe the same person. After an email,
+                # only an explicit additional name without contacts can do so.
+                if person and "email" in person and not (
+                        explicit and not contacts and name.keys().isdisjoint(person)):
+                    person = None
+                if person is None:
+                    person = {"default_affiliation_ids": []}
+                    result.append(person)
+                require(name.keys().isdisjoint(person), AMBIGUOUS)
+                person.update(name)
+            require(person is not None and contacts.keys().isdisjoint(person), AMBIGUOUS)
+            person.update(contacts)
+            for uid in ids:
+                if uid not in person["default_affiliation_ids"]:
+                    person["default_affiliation_ids"].append(uid)
+        if len(result) - start > 1:
+            require(all("email" in p for p in result[start:]), AMBIGUOUS)
+    require(result, AMBIGUOUS)
+    return result
+
+
+def parse_paste(text, registry):
+    """Keep the single-person interface, rejecting a multi-person paste."""
+    people = parse_batch(text, registry)
+    require(len(people) == 1, AMBIGUOUS)
+    return people[0]
