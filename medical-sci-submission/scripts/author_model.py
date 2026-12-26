@@ -211,10 +211,9 @@ def parse_batch(text, registry):
                     require(re.fullmatch(r"[A-Za-z.'-]+(?: +[A-Za-z.'-]+){1,4}", line), AMBIGUOUS)
                     first, *middle, last = line.split()
                     name = dict(first_name=first, middle_name=" ".join(middle), last_name=last)
-                # A second language may describe the same person. After an email,
-                # only an explicit additional name without contacts can do so.
-                if person and "email" in person and not (
-                        explicit and not contacts and name.keys().isdisjoint(person)):
+                # Once a unit is bound, a new name always starts another record.
+                bilingual = explicit and not contacts and name.keys().isdisjoint(person or {})
+                if person and (person["default_affiliation_ids"] or ("email" in person and not bilingual)):
                     person = None
                 if person is None:
                     person = {"default_affiliation_ids": []}

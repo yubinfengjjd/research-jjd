@@ -141,9 +141,9 @@ class Desk(unittest.TestCase):
     def test_alias_is_not_name(self):
         from author_model import parse_paste
         self.registry["affiliations"][0]["aliases_zh"] = ["合成机构"]
-        text = "Fixture Xzero\nx@example.test\n0000-0000-0000-0000\n合成机构"
         for name in ("", "合成甲"):
-            result = parse_paste(text + ("\n姓名：" + name if name else ""), self.registry)
+            text = "Fixture Xzero\n" + (f"姓名：{name}\n" if name else "")
+            result = parse_paste(text + "x@example.test\n0000-0000-0000-0000\n合成机构", self.registry)
             self.assertEqual(result.get("name_zh", ""), name)
             self.assertEqual(result["default_affiliation_ids"], ["z"])
 
@@ -341,9 +341,33 @@ class Desk(unittest.TestCase):
                 state = post("state")
                 self.registry["extension"] = {"keep": True}
                 self.registry["affiliations"][0]["aliases_zh"] = ["合成机构"]
+                self.registry["affiliations"].append(dict(affiliation_id="b", name_en="Other Unit"))
                 saved = post("registry", registry=self.registry, revisions=state["revisions"])
                 self.assertEqual(saved["registry"], self.registry)
                 post("registry", 400, registry=self.registry, revisions=state["revisions"])
+                original = args.registry.read_bytes()
+                en, zh = "英文名：Fixture Alpha", "中文名：合成乙"
+                for first, second in ((en, zh), (zh, en)):
+                    unit = "\n单位：合成机构"
+                    two = second + "\n邮箱：b@example.test\n单位：Other Unit"
+                    for has_email in (False, True):
+                        with self.subTest(first=first, has_email=has_email):
+                            head = first + ("\n邮箱：a@example.test" if has_email else "") + unit
+                            people = post("parse-batch", 200 if has_email else 400,
+                                          revisions=saved["revisions"], text=head + "\n" + two)
+                            self.assertEqual(args.registry.read_bytes(), original)
+                            if has_email:
+                                self.assertEqual([p["email"] for p in people], ["a@example.test", "b@example.test"])
+                                self.assertEqual([p["default_affiliation_ids"] for p in people], [["z"], ["b"]])
+                                english, chinese = people if first == en else reversed(people)
+                                self.assertEqual(english["last_name"], "Alpha")
+                                self.assertNotIn("name_zh", english)
+                                self.assertEqual(chinese["name_zh"], "合成乙")
+                                self.assertNotIn("first_name", chinese)
+                    grouped = post("parse-batch", revisions=saved["revisions"], text=first + unit + "\n\n" + two)
+                    self.assertEqual([p["default_affiliation_ids"] for p in grouped], [["z"], ["b"]])
+                    single = post("parse", revisions=saved["revisions"], text=first + "\n" + second + unit)
+                    self.assertEqual((single["last_name"], single["name_zh"]), ("Alpha", "合成乙"))
                 draft = post("parse", revisions=saved["revisions"],
                              text="Fixture Xzero\nx@example.test\n0000-0000-0000-0000\n合成机构")
                 self.assertEqual(draft["default_affiliation_ids"], ["z"])
