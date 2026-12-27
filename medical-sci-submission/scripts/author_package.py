@@ -1,4 +1,5 @@
 """Build a new private workspace, publish materials only after mechanical checks."""
+from collections import Counter
 import csv
 from datetime import datetime
 import json
@@ -71,10 +72,61 @@ def preview(data):
     return data
 
 
-def typography(doc, title, headings):
+def font_values(props):
+    """Read explicit Latin family and half-point size independently."""
+    if props is None:
+        return None, None
+    fonts = props.find(qn("w:rFonts"))
+    name = None if fonts is None else fonts.get(qn("w:ascii")) or fonts.get(qn("w:hAnsi"))
+    size = props.find(qn("w:sz"))
+    return name, Pt(int(size.get(qn("w:val"))) / 2) if size is not None else None
+
+
+def body_typography(doc, paragraphs, headings):
+    defaults = doc.styles.element.find("w:docDefaults/w:rPrDefault/w:rPr", doc.element.nsmap)
+    default_name, default_size = font_values(defaults)
+    normal = doc.styles["Normal"]
+    name, size = font_values(normal.element.rPr)
+    base = name or default_name, size or default_size
+    # The stock Word theme contributes 11 pt even for an otherwise blank document.
+    fonts = defaults.find(qn("w:rFonts")) if defaults is not None else None
+    stock_size = default_size == Pt(11) and fonts is not None and fonts.get(qn("w:asciiTheme"))
+    theme_only = not base[0] and not size and (not default_size or bool(stock_size))
+    names, sizes = Counter(), Counter()
+    excluded = {p._p for p in headings}
+    for p in paragraphs:
+        style = p.style
+        if p._p in excluded or style.name in (HEADER, DECL, "Title") or style.name.startswith("Heading "):
+            continue
+        family = points = None
+        while style and style.style_id != normal.style_id:
+            local_name, local_size = font_values(style.element.rPr)
+            family, points = family or local_name, points or local_size
+            style = style.base_style
+        for run in p.runs:
+            weight = len(re.sub(r"\s+", "", run.text))
+            if not weight:
+                continue
+            direct_name, direct_size = font_values(run._r.rPr)
+            names[direct_name or family or base[0]] += weight
+            sizes[direct_size or points or base[1]] += weight
+            if direct_name or direct_size or family or points:
+                theme_only = False
+    if theme_only:
+        return ("Arial", Pt(12)), True
+    # No font specified is not another font family competing in the vote.
+    names.pop(None, None)
+    sizes.pop(None, None)
+    family = names.most_common(1)[0][0] if names else base[0]
+    points = sizes.most_common(1)[0][0] if sizes else base[1]
+    return (family or "Arial", points or Pt(12)), False
+
+
+def typography(doc, title, headings, paragraphs=None):
     """Prefer explicit local formatting. A template theme alone is not a font choice."""
-    normal = doc.styles["Normal"].font
-    body = (normal.name or "Arial", normal.size or Pt(12))
+    if paragraphs is None:
+        paragraphs = [p for p in doc.paragraphs if p._p != title._p]
+    body, fill_normal = body_typography(doc, paragraphs, headings)
 
     def heading(p, default):
         if p is None:
@@ -91,8 +143,9 @@ def typography(doc, title, headings):
         return name, (local and local.size) or size or Pt(default)
 
     sections = [heading(p, 15) for p in headings]
-    return dict(body=body, title=heading(title, 16), sections=sections,
-                heading=sections[0] if sections else heading(None, 15), byline=(body[0], Pt(11)))
+    return dict(body=body, fill_normal=fill_normal, title=heading(title, 16), sections=sections,
+                heading=sections[0] if sections else heading(None, 15),
+                byline=(body[0], min(Pt(11), max(Pt(10.5), body[1]))))
 
 
 def set_font(font, spec, bold=None):
@@ -105,9 +158,10 @@ def set_font(font, spec, bold=None):
         font.bold = bold
 
 
-def format_source(doc, title, headings):
-    spec = typography(doc, title, headings)
-    set_font(doc.styles["Normal"].font, spec["body"])
+def format_source(doc, title, headings, paragraphs=None):
+    spec = typography(doc, title, headings, paragraphs)
+    if spec["fill_normal"]:
+        set_font(doc.styles["Normal"].font, spec["body"])
     set_font(doc.styles[HEADER].font, spec["byline"], False)
     set_font(doc.styles[DECL].font, spec["body"], False)
     for p, (name, size) in [(title, spec["title"]), *zip(headings, spec["sections"])]:
@@ -265,7 +319,7 @@ def edit_blocks(doc, data, blind, source):
             "Cannot replace paragraph containing a field or protected content")
     headings = [p for p in paragraphs[i:] if p.text.strip().casefold() in
                 {"abstract", "introduction", "摘要", "引言"}]
-    spec = format_source(doc, paragraphs[title], headings)
+    spec = format_source(doc, paragraphs[title], headings, paragraphs[i:])
     if not blind:
         write_byline(doc, data, spec, anchor)
     for p in remove:

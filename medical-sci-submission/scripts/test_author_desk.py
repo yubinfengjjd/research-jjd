@@ -98,6 +98,100 @@ class Desk(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             self.generate()
 
+    def check_body_font(self, location):
+        from docx.enum.style import WD_STYLE_TYPE
+        from docx.shared import Pt
+        family = "Times New Roman"
+        body = self.doc.paragraphs[-1]
+        defaults = self.doc.styles.element.find("w:docDefaults/w:rPrDefault/w:rPr", body._p.nsmap)
+        if location == "defaults":
+            fonts = defaults.find(qn("w:rFonts"))
+            fonts.attrib.clear()
+            for attr in ("ascii", "hAnsi"):
+                fonts.set(qn("w:" + attr), family)
+            defaults.find(qn("w:sz")).set(qn("w:val"), "21")
+        elif location == "none":
+            defaults.clear()
+        else:
+            if location == "normal":
+                target = self.doc.styles["Normal"]
+            elif location == "style":
+                parent = self.doc.styles.add_style("Body Parent", WD_STYLE_TYPE.PARAGRAPH)
+                child = self.doc.styles.add_style("Body Child", WD_STYLE_TYPE.PARAGRAPH)
+                child.base_style = parent
+                body.style = child
+                target = parent
+            else:
+                target = body.runs[0]
+            target.font.name, target.font.size = family, Pt(10.5)
+        self.doc.save(self.source)
+
+        def effective(doc):
+            p = next(p for p in doc.paragraphs if p.text.startswith("Body 42"))
+            style = p.style
+            fonts = [p.runs[0].font]
+            while style is not None:
+                fonts.append(style.font)
+                style = style.base_style
+            base = doc.styles.element.find("w:docDefaults/w:rPrDefault/w:rPr", p._p.nsmap)
+            name = next((f.name for f in fonts if f.name), None)
+            size = next((f.size.pt for f in fonts if f.size), None)
+            if not name:
+                name = base.find(qn("w:rFonts")).get(qn("w:ascii"))
+            if not size:
+                size = int(base.find(qn("w:sz")).get(qn("w:val"))) / 2
+            return name, size
+
+        expected = ("Arial", 12) if location == "none" else (family, 10.5)
+        if location != "none":
+            self.assertEqual(effective(Document(self.source)), expected)
+        folder = self.generate() / "materials"
+        manuscript = Document(folder / "Manuscript.docx")
+        title = Document(folder / "Title_Page.docx")
+        self.assertEqual(effective(manuscript), expected)
+        for doc in (manuscript, title):
+            byline = doc.paragraphs[1].runs[0].font
+            self.assertEqual(byline.name, expected[0])
+            self.assertEqual(byline.size.pt, 11 if location == "none" else 10.5)
+        self.assertEqual((title.styles["Normal"].font.name, title.styles["Normal"].font.size.pt), expected)
+        for p in manuscript.paragraphs:
+            if p.style.name == "Author Desk Declaration":
+                for run in p.runs:
+                    self.assertEqual(run.font.name, expected[0])
+                    if not run.bold:
+                        self.assertEqual(run.font.size.pt, expected[1])
+
+    def test_body_font_normal(self):
+        self.check_body_font("normal")
+
+    def test_body_font_doc_defaults(self):
+        self.check_body_font("defaults")
+
+    def test_body_font_run(self):
+        self.check_body_font("run")
+
+    def test_body_font_parent_style(self):
+        self.check_body_font("style")
+
+    def test_body_font_unspecified(self):
+        self.check_body_font("none")
+
+    def test_body_font_weighted_by_text_not_runs(self):
+        from docx.shared import Pt
+        normal = self.doc.styles["Normal"].font
+        normal.name, normal.size = "Georgia", Pt(13)
+        body = self.doc.paragraphs[-1]
+        for _ in range(6):
+            body.add_run("x")
+        long_run = body.add_run("Synthetic majority text. " * 4)
+        long_run.font.name, long_run.font.size = "Times New Roman", Pt(10.5)
+        self.doc.save(self.source)
+        target = Document(self.generate() / "materials/Manuscript.docx")
+        self.assertEqual(target.paragraphs[1].runs[0].font.name, "Times New Roman")
+        self.assertEqual(target.styles["Author Desk Declaration"].font.size.pt, 10.5)
+        self.assertEqual(target.styles["Normal"].font.name, "Georgia")
+        self.assertEqual(target.styles["Normal"].font.size.pt, 13)
+
     def test_theme_fallback_and_inheritance(self):
         from docx.shared import Pt
         self.doc.paragraphs[0].style = "Title"
