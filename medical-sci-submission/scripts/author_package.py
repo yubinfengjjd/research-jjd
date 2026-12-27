@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
 from docx.shared import Pt
 from lxml import etree
@@ -72,21 +73,40 @@ def preview(data):
     return data
 
 
-def font_values(props):
-    """Read explicit Latin family and half-point size independently."""
+def theme_fonts(doc):
+    """Resolve Latin theme references, leaving stock Office faces as defaults."""
+    try:
+        theme = etree.fromstring(doc.part.part_related_by(RT.THEME).blob)
+    except KeyError:
+        return {}
+    result = {}
+    for slot in ("major", "minor"):
+        latin = theme.find(f".//{{*}}fontScheme/{{*}}{slot}Font/{{*}}latin")
+        face = latin.get("typeface", "").strip() if latin is not None else ""
+        if face and face.casefold() not in {"calibri", "calibri light", "cambria", "aptos", "aptos display"}:
+            result[slot + "Ascii"] = result[slot + "HAnsi"] = face
+    return result
+
+
+def font_values(props, themes):
+    """Read Latin family and half-point size independently."""
     if props is None:
         return None, None
     fonts = props.find(qn("w:rFonts"))
-    name = None if fonts is None else fonts.get(qn("w:ascii")) or fonts.get(qn("w:hAnsi"))
+    name = None
+    if fonts is not None:
+        ref = fonts.get(qn("w:asciiTheme")) or fonts.get(qn("w:hAnsiTheme"))
+        name = themes.get(ref) or fonts.get(qn("w:ascii")) or fonts.get(qn("w:hAnsi"))
     size = props.find(qn("w:sz"))
     return name, Pt(int(size.get(qn("w:val"))) / 2) if size is not None else None
 
 
 def body_typography(doc, paragraphs, headings):
     defaults = doc.styles.element.find("w:docDefaults/w:rPrDefault/w:rPr", doc.element.nsmap)
-    default_name, default_size = font_values(defaults)
+    themes = theme_fonts(doc)
+    default_name, default_size = font_values(defaults, themes)
     normal = doc.styles["Normal"]
-    name, size = font_values(normal.element.rPr)
+    name, size = font_values(normal.element.rPr, themes)
     base = name or default_name, size or default_size
     # The stock Word theme contributes 11 pt even for an otherwise blank document.
     fonts = defaults.find(qn("w:rFonts")) if defaults is not None else None
@@ -94,20 +114,29 @@ def body_typography(doc, paragraphs, headings):
     theme_only = not base[0] and not size and (not default_size or bool(stock_size))
     names, sizes = Counter(), Counter()
     excluded = {p._p for p in headings}
+
+    def inherited(style):
+        family = points = None
+        while style and style.style_id != normal.style_id:
+            local_name, local_size = font_values(style.element.rPr, themes)
+            family, points = family or local_name, points or local_size
+            style = style.base_style
+        return family, points
+
     for p in paragraphs:
         style = p.style
         if p._p in excluded or style.name in (HEADER, DECL, "Title") or style.name.startswith("Heading "):
             continue
-        family = points = None
-        while style and style.style_id != normal.style_id:
-            local_name, local_size = font_values(style.element.rPr)
-            family, points = family or local_name, points or local_size
-            style = style.base_style
+        family, points = inherited(style)
         for run in p.runs:
             weight = len(re.sub(r"\s+", "", run.text))
             if not weight:
                 continue
-            direct_name, direct_size = font_values(run._r.rPr)
+            direct_name, direct_size = font_values(run._r.rPr, themes)
+            if run._r.style:
+                char_name, char_size = inherited(run.style)
+                direct_name = direct_name or char_name
+                direct_size = direct_size or char_size
             names[direct_name or family or base[0]] += weight
             sizes[direct_size or points or base[1]] += weight
             if direct_name or direct_size or family or points:
@@ -332,14 +361,21 @@ def edit_blocks(doc, data, blind, source):
 
 
 def blind_check(path, registry):
-    tokens = []
+    def address_key(value):
+        return "".join(c for c in value.casefold() if c.isalnum())
+
+    tokens, addresses = [], set()
     for unit in registry["affiliations"]:
         tokens.extend([unit["name_en"], *unit.get("aliases_zh", []),
                        unit.get("hospital", ""), unit.get("university", "")])
     for person in registry["authors"]:
         names = [person.get(k, "").strip() for k in ("first_name", "middle_name", "last_name")]
         tokens.extend([" ".join(filter(None, names)), *(person.get(k, "")
-                      for k in ("email", "orcid", "name_zh", "corresponding_address"))])
+                      for k in ("email", "orcid", "name_zh"))])
+        address = address_key(person.get("corresponding_address", ""))
+        # A short fragment such as a room number is not a distinctive address.
+        if len(address) >= 6:
+            addresses.add(address)
 
     def compact(value):
         return re.sub(r"\s+", "", value).casefold()
@@ -361,6 +397,10 @@ def blind_check(path, registry):
                 visible = " ".join("".join(p.itertext()) for p in root.iter(qn("w:p")))
                 require(not re.search(r"[\w.+-]+@[\w.-]+\.\w+|\d{4}-\d{4}-\d{4}-\d{3}[Xx\d]", visible),
                         "Possible contact identity in document")
+            if addresses:
+                normalized = address_key(text)
+                require(not any(a in normalized for a in addresses),
+                        "Possible address identity in DOCX. Manual review required")
             require(not any(compact(t) in text for t in tokens if t.strip())
                     and not root.xpath("//*[@*[local-name()='author']]")
                     and "mailto:" not in text, "Possible identity in DOCX. Manual review required")

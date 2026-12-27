@@ -98,6 +98,86 @@ class Desk(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             self.generate()
 
+    def test_blind_address_punctuation(self):
+        self.paper["blind_mode"] = "double_blind"
+        section = self.doc.sections[0]
+        targets = {"header": section.header.paragraphs[0], "footer": section.footer.paragraphs[0],
+                   "body": self.doc.add_paragraph()}
+        address = "Fixture Lane, Synthetic District"
+        for stored, printed in ((address + ".", address), (address, address.replace(",", " "))):
+            self.registry["authors"][0]["corresponding_address"] = stored
+            for location, p in targets.items():
+                p.add_run(printed[:8])
+                p.add_run(printed[8:])
+                self.doc.save(self.source)
+                with self.subTest(location=location, printed=printed):
+                    with self.assertRaisesRegex(ValueError, "identity"):
+                        self.generate()
+                    self.assertFalse(list(self.out.glob("*/materials")))
+                p.clear()
+
+    def test_clean_blind_short_address(self):
+        self.paper["blind_mode"] = "double_blind"
+        self.doc.save(self.source)
+        for address in ("", " . , ", "42", "Fixture Lane, Synthetic District."):
+            self.registry["authors"][0]["corresponding_address"] = address
+            with self.subTest(address=address):
+                self.assertTrue((self.generate() / "materials/Manuscript.docx").is_file())
+
+    def check_generated_fonts(self, doc, size):
+        for p in doc.paragraphs:
+            if p.style.name in ("Author Desk Byline", "Author Desk Declaration"):
+                for r in p.runs:
+                    self.assertEqual(r.font.name, "Times New Roman")
+                    if p.text not in ("Author Contributions", "Funding", "Competing Interests"):
+                        self.assertEqual(r.font.size.pt, size)
+
+    def test_custom_theme_body(self):
+        from docx.opc.constants import RELATIONSHIP_TYPE as RT
+        from lxml import etree
+        part = self.doc.part.part_related_by(RT.THEME)
+        theme = etree.fromstring(part.blob)
+        theme.find(".//{*}minorFont/{*}latin").set("typeface", "Times New Roman")
+        part._blob = etree.tostring(theme)
+        self.doc.save(self.source)
+        target = Document(self.generate() / "materials/Manuscript.docx")
+        for doc in (Document(self.source), target):
+            body = next(p for p in doc.paragraphs if p.text.startswith("Body 42"))
+            self.assertEqual(body.style.name, "Normal")
+            for font in (body.runs[0].font, body.style.font):
+                self.assertIsNone(font.name)
+                self.assertIsNone(font.size)
+            props = doc.styles.element.find("w:docDefaults/w:rPrDefault/w:rPr", body._p.nsmap)
+            self.assertEqual(props.find(qn("w:rFonts")).get(qn("w:asciiTheme")), "minorHAnsi")
+            self.assertEqual(props.find(qn("w:sz")).get(qn("w:val")), "22")
+            xml = etree.fromstring(doc.part.part_related_by(RT.THEME).blob)
+            self.assertEqual(xml.find(".//{*}minorFont/{*}latin").get("typeface"), "Times New Roman")
+        self.check_generated_fonts(target, 11)
+
+    def test_inherited_character_style(self):
+        from docx.enum.style import WD_STYLE_TYPE
+        from docx.shared import Pt
+        normal = self.doc.styles["Normal"].font
+        normal.name, normal.size = "Georgia", Pt(12)
+        parent = self.doc.styles.add_style("Fixture Parent", WD_STYLE_TYPE.CHARACTER)
+        child = self.doc.styles.add_style("Fixture Child", WD_STYLE_TYPE.CHARACTER)
+        child.base_style = parent
+        parent.font.name, child.font.size = "Times New Roman", Pt(10.5)
+        for run in self.doc.paragraphs[-1].runs:
+            run.style = child
+        self.doc.save(self.source)
+        target = Document(self.generate() / "materials/Manuscript.docx")
+        for doc in (Document(self.source), target):
+            body = next(p for p in doc.paragraphs if p.text.startswith("Body 42"))
+            for run in body.runs:
+                self.assertIsNone(run.font.name)
+                self.assertIsNone(run.font.size)
+                self.assertEqual(run.style.base_style.font.name, "Times New Roman")
+                self.assertEqual(run.style.font.size.pt, 10.5)
+            self.assertEqual(body.style.font.name, "Georgia")
+            self.assertEqual(body.style.font.size.pt, 12)
+        self.check_generated_fonts(target, 10.5)
+
     def check_body_font(self, location):
         from docx.enum.style import WD_STYLE_TYPE
         from docx.shared import Pt
