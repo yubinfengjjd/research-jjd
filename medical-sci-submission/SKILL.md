@@ -1,6 +1,6 @@
 ---
 name: medical-sci-submission
-description: Use when adapting an existing medical manuscript to a chosen journal and article type, reviewing or proposing evidence-grounded manuscript titles, preparing author details, declarations, cover-letter drafts, reporting checklists and submission files (期刊适配、论文标题审查与拟定、投稿材料准备). Supports standalone DOCX and multiple medical article types. Does not upload or submit materials.
+description: Use when adapting an existing medical manuscript to a chosen journal and article type, reviewing or proposing evidence-grounded manuscript titles, preparing author details, declarations, cover-letter drafts, reporting checklists and submission files (期刊适配、论文标题审查与拟定、投稿材料准备). Supports standalone DOCX and multiple medical article types. Includes upload bundles, portal paste sheets, offline planning and explicitly authorized Elsevier NSE draft assistance for steps 1–7. Preparation grants no browser authority. Review is read-only. Never submit.
 ---
 
 # 期刊适配与投稿材料准备
@@ -8,6 +8,8 @@ description: Use when adapting an existing medical manuscript to a chosen journa
 把已有稿件适配到目标期刊，交付可供作者核对的投稿材料。准备材料不等于允许发送、投稿或操作投稿门户。
 
 ## 入口与边界
+
+- **门户交接**　成品核定后按[工具接口](references/helpers.md)生成上传目录和私密核对表。遇 Elsevier 新投稿流程先读[门户步骤与红线](references/elsevier-nse-portal.md)。先离线演练。仅经作者明确授权且已在本机 Orca 登录，才可辅助指定期刊和草稿的第 1–7 步。页面不符立即停。首次条款、声明、review 五框及最终提交均由作者本人操作。当前仅经合成测试，未验证实页。
 
 - **流水线**：从材料路径向上找 `PROJECT.md`，读“写作目标”、`04_manuscript/作者决定.md` 的“通用”和 `## Submission`。第 12 步已确认后用 `05_final/` 当前字段版主稿，保留原件。新稿放 `06_submission/<journal>/<version>/`，过程放 `_process/Submission/<date>_<version>/`。完成后第 13 行为 `待确认`。
 - **独立稿件**：直接处理 DOCX；确定目标期刊、文章类型、实际研究设计和输出目录。不要求 0–12 步、不要求 Methods/Results 固定结构，不创建 `PROJECT.md` 或虚构上游状态。过程目录与干净交付目录分开。

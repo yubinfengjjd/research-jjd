@@ -106,3 +106,25 @@ python scripts/submission_state.py PROJECT.md --changed-stage 11
 ```
 
 仅输出迁移后文本，不覆盖 PROJECT。先确保第 12 行存在（按 pipeline 约定迁移），再补第 13 行“未开始”；影响主稿的 0–11 步变化使已存在的 12/13 需返工，12 步变化使 13 需返工，13 的常规排版不修改上游。`--unaffected-main` 用于经实际判断确不影响主稿/引用的修改；其他下游科学状态仍由 pipeline 依赖关系管理。脚本从不设置“已确认”。
+
+## 门户材料、离线演练与授权草稿辅助
+
+从技能目录运行，Python 3.11+ 标准库。仅选已核定成品。过程文件和排座资料留在仓外私密目录。以下相对路径仅示意，替换为实际仓外路径，输出使用全新版本。详见[七步、红线与页面识别条件](elsevier-nse-portal.md)。
+
+~~~text
+python scripts/portal_bundle.py --source FINISHED --paper PRIVATE/paper_authors.json --registry PRIVATE/authors_registry.json --config PRIVATE/config.json --out PROJECT/06_submission/EXAMPLE/v1
+python -B scripts/elsevier_nse_assist.py --payload PROJECT/06_submission/EXAMPLE/v1/portal_payload.json --from-step 1 --to-step 7 --dry-run
+~~~
+
+- 配置为 UTF-8 JSON。合成样板见 scripts/test_portal.py 的 fixture。必填 journal、journal_id、article_type、primary_id（当篇某一通讯 author_id）、abstract、keywords（有序字符串数组）、funding（确认文本）、classifications（有序数组）、classification_min、classification_max、data_answer、data_reason、data_statement、field、files 和 confirmed。后者仅在逐项核实、记录依据后设为 true，不能授予操作权。只支持 No、Other 和最多 200 字符的原文。尚无草稿时可省 draft_id，之后须用 --draft-id 指定已有草稿，不能改绑。
+- 使用 paper_authors.json 时明确传 --registry 或配置内嵌 registry 对象，同排座台 schema_version 1。也可直接传 --paper PRIVATE/paper_authors_resolved.json 使用排座台当篇快照，此时不要同时指定主库。无默认发现。标题取 manuscript_title，逐席须提供已确认的 contribution_roles_override、英文名、邮箱和机构。机构需 name_en 和 city、country，或 name_en 与唯一 ringgold_match 文本。脚本不会使用建议角色代替确认。
+- files 用[槽位原名](elsevier-nse-portal.md)作键，每个值为成品目录下直接文件名数组。两个必选槽各一份。仅复制白名单到 Upload_Ready，编号 01–09，同槽后续附件追加 _02 等序号。拒绝路径穿越、链接、重复内容和已有版本。人工核实实际文件内容和盲审要求，失败版本不得使用。
+- 版本根的 `00_<Journal>_Portal_Paste_Sheet.md` 和 `portal_payload.json` 含联系方式，仅供私密核对，禁止上传。payload v1 记录槽位、文件名与 SHA-256、顺序作者和表单事实。离线计划核文件摘要，不调用浏览器。可用 --step 4 替代范围，不能混用。
+
+只有作者已在本机 Orca 登录并明确授权本次目标草稿与步骤，才允许去掉 --dry-run。将 PAGE_ID 换为核对过的浏览器标签标识，DRAFT_ID 换为该稿编号。以下示例只授权辅助第 4 步。--authorized 仅记录调用方对当次授权的确认，不能自行取得作者同意。
+
+~~~text
+python -B scripts/elsevier_nse_assist.py --payload PROJECT/06_submission/EXAMPLE/v1/portal_payload.json --page PAGE_ID --draft-id DRAFT_ID --step 4 --authorized
+~~~
+
+授权范围可以用 --from-step 和 --to-step 限定，省略两端默认 1–7。退出码 2 表示停止，请核当前草稿与已保存内容，禁止自动重试。第 7 步完成后，只有 review 页七步均 Done 才打印含 draft_url、done 和 submitted=false 的私密 JSON 回执。按 --step 7 在 review 页可重新只读核验。回执不证明已投稿或已收件。
