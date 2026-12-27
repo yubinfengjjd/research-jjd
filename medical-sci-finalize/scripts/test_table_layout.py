@@ -30,9 +30,51 @@ class Layout(unittest.TestCase):
                           table_captions={"S1": "Supplementary Table S1. Example. Notes."})
 
     def test_sizes(self):
+        self.model["table_captions"]["S1"] += " Formula $x_1$."
         for n, size in [(5, 9), (6, 8.5), (7, 8.5), (8, 8), (9, 8), (10, 7.5), (11, 7.5)]:
             self.path.write_text(block(n), encoding="utf-8")
-            self.assertEqual(build.add_table(build.new_document(), "S1", self.model)["font_size_pt"], size)
+            doc = build.new_document()
+            self.assertEqual(build.add_table(doc, "S1", self.model)["font_size_pt"], size)
+            self.assertEqual(doc.paragraphs[-1].runs[0].font.size, build.Pt(size))
+            self.assertEqual(doc.paragraphs[-1]._p.xpath(".//m:r/w:rPr/w:sz/@w:val"), [str(int(2 * size))] * 2)
+
+    def test_column_alignment(self):
+        equation = r"$1.2 \times 10^{-3}$"
+        numbers = ("1.2 × 10⁻³", "1.2 × 10^-3", equation, "1.2e-3", "<0.001", "≥0.05",
+                   "−0.35", "12.5%", "120 (45.2%)", "0.82 (0.73–0.91)", "0.82 [0.73, 0.91]",
+                   "4.32 ± 1.02", "1,234", "0.023*")
+        for value in numbers:
+            with self.subTest(value=value):
+                self.path.write_text(
+                    f"|Group|Value|\n|---|---|\n|Stage 2|{value}|\n|T1–T2|NA|\n|Model 1|–|\n|Control||",
+                    encoding="utf-8")
+                doc = build.new_document()
+                build.add_heading(doc, build.SUPPLEMENT_TITLE, 16)
+                build.add_blank(doc)
+                build.add_table(doc, "S1", self.model)
+                build.add_blank(doc)
+                self.verify(doc)
+                table = doc.tables[0]
+                for row in table.rows[1:]:
+                    self.assertEqual([c.paragraphs[0].alignment for c in row.cells], [Align.LEFT, Align.RIGHT])
+                p = table.cell(1, 1).paragraphs[0]
+                if value == equation:
+                    self.assertEqual(p._p.xpath(".//m:oMath/m:sSup/m:sup//m:t/text()"), ["-", "3"])
+                    jc = p._p.xpath("m:oMathPara/m:oMathParaPr/m:jc")
+                    self.assertEqual([x.get(qn("m:val")) for x in jc], ["right"])
+                    jc[0].set(qn("m:val"), "center")
+                    path = self.root / "centered.docx"
+                    doc.save(path)
+                    errors = check.check_document(path, self.model, "supp")["errors"]
+                    self.assertIn("incorrect alignment", " ".join(errors))
+                    jc[0].set(qn("m:val"), "right")
+                else:
+                    self.assertEqual(p.text, value)
+                p.alignment = Align.LEFT
+                path = self.root / "wrong.docx"
+                doc.save(path)
+                errors = check.check_document(path, self.model, "supp")["errors"]
+                self.assertIn("incorrect alignment", " ".join(errors))
 
     def test_sections(self):
         self.path.write_text("\n\n".join(map(block, [5, 11, 12, 9])), encoding="utf-8")
@@ -110,11 +152,12 @@ class Layout(unittest.TestCase):
         table.autofit = True
         table.rows[1]._tr.xpath(".//w:cantSplit")[0].set(qn("w:val"), "0")
         table.rows[1].cells[0].paragraphs[0].runs[0].font.size = build.Pt(7)
+        doc.paragraphs[-2].runs[0].font.size = build.Pt(11)
         table._tbl.xpath(".//w:insideV")[0].set(qn("w:val"), "single")
         path = self.root / "tampered.docx"
         doc.save(path)
         errors = " ".join(check.check_document(path, self.model, "supp", shading=False)["errors"])
-        for expected in ("margins", "caption", "fixed", "pagination", "font", "borders", "shading"):
+        for expected in ("margins", "caption", "fixed", "pagination", "font", "borders", "shading", "note font"):
             self.assertIn(expected, errors)
 
     def test_wide_figure_after_table(self):

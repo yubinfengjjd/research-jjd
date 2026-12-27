@@ -620,9 +620,24 @@ def start_content(doc, wide=False):
 
 
 def cell_alignment(text):
-    numeric = re.fullmatch(r'(?:[\d\s.,%<>=≤≥±+−–—:;()/\[\]*-]|[Ee][+-]?\d+|CI|to)+', text, re.I)
+    # OMML supplies the exponent as plain text; literal powers may use ^ or superscripts.
+    numeric = re.fullmatch(r'(?:[\d\s.,%<>=≤≥±+−–—:;()/\[\]*×^⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹-]|[Ee][+-]?\d+|CI|to)+', text, re.I)
     return (WD_ALIGN_PARAGRAPH.RIGHT if numeric and re.search(r'\d', text)
             else WD_ALIGN_PARAGRAPH.LEFT)
+
+
+def column_alignment(column):
+    values = [v for v in column[1:] if v.strip().upper() not in ('', 'NA', '–', '—', '-')]
+    if values and all(cell_alignment(v) == WD_ALIGN_PARAGRAPH.RIGHT for v in values):
+        return WD_ALIGN_PARAGRAPH.RIGHT
+    return WD_ALIGN_PARAGRAPH.LEFT
+
+
+def set_table_size(paragraph, size):
+    for run in paragraph.runs:
+        run.font.size = Pt(size)
+    for math_run in paragraph._p.iter(qn('m:r')):
+        property_node(math_run.find(qn('w:rPr')), 'sz', val=round(size * 2))
 
 
 def row_fill(index, count, shading):
@@ -696,12 +711,13 @@ def _add_table_block(doc, key, model, headers, rows, warnings, information, layo
         property_node(margins, side, type='dxa', w=CELL_MARGIN)
     for column, width in zip(table.columns, widths): column.width = width
     repeat = OxmlElement('w:tblHeader'); table.rows[0]._tr.get_or_add_trPr().append(repeat)
+    alignments = [column_alignment(column) for column in columns]
     for row_index, values in enumerate([headers, *rows]):
         row = table.rows[0] if row_index == 0 else table.add_row()
         if row_index:
             property_node(row._tr.get_or_add_trPr(), 'cantSplit')
         fill = row_fill(row_index, len(rows), shading)
-        for cell, value, width, column in zip(row.cells, values, widths, columns):
+        for cell, value, width, alignment in zip(row.cells, values, widths, alignments):
             cell.width = width
             props = cell._tc.get_or_add_tcPr()
             if not row_index:
@@ -710,21 +726,28 @@ def _add_table_block(doc, key, model, headers, rows, warnings, information, layo
                 property_node(props, 'shd', val='clear', fill=fill)
             property_node(props, 'vAlign', val='center')
             paragraph = cell.paragraphs[0]
-            paragraph.alignment = (cell_alignment(column[row_index]) if row_index
-                                   else WD_ALIGN_PARAGRAPH.CENTER)
+            paragraph.alignment = alignment if row_index else WD_ALIGN_PARAGRAPH.CENTER
             paragraph.paragraph_format.line_spacing = 1
             paragraph.paragraph_format.keep_with_next = False
             paragraph.paragraph_format.keep_together = False
             wrap = OxmlElement('w:wordWrap'); wrap.set(qn('w:val'), '1')
             paragraph._p.get_or_add_pPr().append(wrap)
             add_inline(paragraph, value, decode_escapes=True)
-            for run in paragraph.runs:
-                run.font.size = Pt(layout['font_size_pt']); run.font.name = 'Arial'
-            for math_run in paragraph._p.iter(qn('m:r')):
-                props = math_run.find(qn('w:rPr')); sz = OxmlElement('w:sz')
-                sz.set(qn('w:val'), str(round(layout['font_size_pt']*2))); props.append(sz)
+            # Word centers standalone equations independently of paragraph alignment.
+            equations = paragraph._p.xpath('m:oMath')
+            if paragraph.alignment == WD_ALIGN_PARAGRAPH.RIGHT and len(equations) == 1 and not paragraph.runs:
+                display = OxmlElement('m:oMathPara')
+                props = OxmlElement('m:oMathParaPr')
+                jc = OxmlElement('m:jc')
+                jc.set(qn('m:val'), 'right')
+                props.append(jc)
+                display.extend([props, equations[0]])
+                paragraph._p.append(display)
+            set_table_size(paragraph, layout['font_size_pt'])
+            for run in paragraph.runs: run.font.name = 'Arial'
     if index == total and caption[end:]:
         p = doc.add_paragraph(style='Caption'); add_inline(p, caption[end:])
+        set_table_size(p, layout['font_size_pt'])
         for run in p.runs: run.bold = False
     return layout
 

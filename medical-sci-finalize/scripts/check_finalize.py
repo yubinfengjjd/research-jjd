@@ -285,11 +285,13 @@ def check_rules(table, label, shading, errors):
                 70 <= int(margins.find(qn('w:'+side)).get(qn('w:w'), 0)) <=
                 (80 if side in ('top', 'bottom') else 100)):
             errors.append(f'Table {label}: incorrect {side} cell margin')
+    rows = [[doc_paragraph_text(c.paragraphs[0]) for c in row.cells] for row in table.rows]
+    alignments = [build.column_alignment(column) for column in zip(*rows)]
     for i, row in enumerate(table.rows):
         if not enabled(row, 'cantSplit' if i else 'tblHeader'):
             errors.append(f'Table {label}: missing row pagination setting at row {i+1}')
         fill = build.row_fill(i, len(table.rows)-1, shading)
-        for cell in row.cells:
+        for cell, alignment in zip(row.cells, alignments):
             props = cell._tc.tcPr
             lines = props.find(qn('w:tcBorders'))
             if (lines is not None if i else
@@ -299,8 +301,11 @@ def check_rules(table, label, shading, errors):
             if (bg is not None if not fill else not matches(props, 'shd', dict(fill=fill))):
                 errors.append(f'Table {label}: incorrect shading at row {i+1}')
             p = cell.paragraphs[0]
-            align = build.cell_alignment(doc_paragraph_text(p)) if i else build.WD_ALIGN_PARAGRAPH.CENTER
-            if p.alignment != align or not matches(props, 'vAlign', dict(val='center')):
+            align = alignment if i else build.WD_ALIGN_PARAGRAPH.CENTER
+            math_only = not p.runs and len(p._p.xpath('.//m:oMath')) == 1
+            wrong_math = (align == build.WD_ALIGN_PARAGRAPH.RIGHT and math_only and
+                          p._p.xpath('m:oMathPara/m:oMathParaPr/m:jc/@m:val') != ['right'])
+            if wrong_math or p.alignment != align or not matches(props, 'vAlign', dict(val='center')):
                 errors.append(f'Table {label}: incorrect alignment at row {i+1}')
             if any(r.text and (r.font.name != 'Arial' or r.font.size is None) for r in p.runs):
                 errors.append(f'Table {label}: incorrect font at row {i+1}')
@@ -390,15 +395,19 @@ def check_document(path, model, kind, shading=True):
                 errors.append(f'Table {label}: caption must stay with table')
         elif caption:
             errors.append(f'Table {label}: expected one empty paragraph between blocks')
+        headers, rows = source_blocks[key][index-1]
+        columns = [[rendered_text(t, decode_escapes=True) for t in col] for col in zip(headers,*rows)]
+        sec = owners[table._tbl]
+        layout, widths = build.table_layout(columns, build.usable_width(sec).pt)
         if index == count and source[end:]:
             node = table._tbl.getnext()
             if node is None or node.tag != qn('w:p'):
                 errors.append(f'Table {key}: notes missing after table')
             else:
                 check_caption(Paragraph(node, doc), source[end:], notes=True)
-        headers, rows = source_blocks[key][index-1]
-        columns = [[rendered_text(t, decode_escapes=True) for t in col] for col in zip(headers,*rows)]
-        sec = owners[table._tbl]
+                size = str(round(layout['font_size_pt'] * 2))
+                if node.xpath(f'.//*[self::w:r or self::m:r][not(w:rPr/w:sz/@w:val="{size}")]'):
+                    errors.append(f'Table {label}: note font size must match table')
         wide = len(headers) >= build.WIDE_COLUMNS
         if wide != (sec.orientation == build.WD_ORIENT.LANDSCAPE):
             errors.append(f'Table {label}: wrong section orientation')
@@ -416,7 +425,6 @@ def check_document(path, model, kind, shading=True):
                 landscape_nodes.add(table._tbl.getnext())
                 if owners.get(table._tbl.getnext()) is not sec:
                     errors.append(f'Table {label}: notes outside landscape section')
-        layout, widths = build.table_layout(columns, build.usable_width(sec).pt)
         layout = dict(table=key, **layout); layouts.append(layout)
         if count > 1:
             layout.update(block=index, blocks=count)
