@@ -104,7 +104,8 @@ class Desk(unittest.TestCase):
         targets = {"header": section.header.paragraphs[0], "footer": section.footer.paragraphs[0],
                    "body": self.doc.add_paragraph()}
         address = "Fixture Lane, Synthetic District"
-        for stored, printed in ((address + ".", address), (address, address.replace(",", " "))):
+        for stored, printed in ((address + ".", address), (address, address.replace(",", " ")),
+                                ("12 A St", "12 A St"), ("杏林路8号", "杏林路8号")):
             self.registry["authors"][0]["corresponding_address"] = stored
             for location, p in targets.items():
                 p.add_run(printed[:8])

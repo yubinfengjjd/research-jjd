@@ -373,8 +373,8 @@ def blind_check(path, registry):
         tokens.extend([" ".join(filter(None, names)), *(person.get(k, "")
                       for k in ("email", "orcid", "name_zh"))])
         address = address_key(person.get("corresponding_address", ""))
-        # A short fragment such as a room number is not a distinctive address.
-        if len(address) >= 6:
+        # Keep short street addresses, but skip empty keys and bare numbers.
+        if address and not address.isdigit():
             addresses.add(address)
 
     def compact(value):
