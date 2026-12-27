@@ -10,6 +10,7 @@ from zipfile import ZipFile
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.oxml.ns import qn
+from docx.shared import Pt
 from lxml import etree
 
 from author_model import PENDING, require, resolve
@@ -51,7 +52,16 @@ def portal(data):
 def preview(data):
     head = ", ".join(x["display"] + x["marks"] for x in data["authors"])
     units = [f"{x['mark']} {x['unit']['name_en']}".strip() for x in data["affiliations"]]
-    data["header"] = "\n".join([head, *units, *data["notes"]])
+    lines = [dict(mark=note[0], text=note[2:]) for note in data["notes"]]
+    lines.append(dict(mark="", text=""))
+    lines.extend(dict(mark=x["mark"], text=x["unit"]["name_en"]) for x in data["affiliations"])
+    if data["contacts"]:
+        lines.append(dict(mark="", text="Corresponding author:", bold=True))
+        lines.extend(dict(mark="", text=contact) for contact in data["contacts"])
+    data["byline_lines"] = lines
+    data["header_lines"] = [head] + [(x["mark"] + " " if x["mark"] else "") + x["text"]
+                                     for x in lines]
+    data["header"] = "\n".join(data["header_lines"])
     paper = data["paper"]
     data["portal"] = "\n".join("\t".join(row) for row in portal(data))
     data["wechat"] = "\n".join([
@@ -61,23 +71,75 @@ def preview(data):
     return data
 
 
-def write_byline(doc, data, anchor=None):
+def typography(doc, title, headings):
+    """Prefer explicit local formatting. A template theme alone is not a font choice."""
+    normal = doc.styles["Normal"].font
+    body = (normal.name or "Arial", normal.size or Pt(12))
+
+    def heading(p, default):
+        if p is None:
+            return body[0], Pt(default)
+        run = next((r for r in p.runs if r.text.strip()), None)
+        local = run.font if run else None
+        style = p.style.font if p.style.name != "Normal" else None
+        name = (local and local.name) or (style and style.name) or body[0]
+        size = style and style.size
+        # Unmodified Word template styles supply theme-only 26/14 pt defaults.
+        if style and not style.name and size and (p.style.name, size.pt) in {
+                ("Title", 26), ("Heading 1", 14)}:
+            size = None
+        return name, (local and local.size) or size or Pt(default)
+
+    sections = [heading(p, 15) for p in headings]
+    return dict(body=body, title=heading(title, 16), sections=sections,
+                heading=sections[0] if sections else heading(None, 15), byline=(body[0], Pt(11)))
+
+
+def set_font(font, spec, bold=None):
+    font.name, font.size = spec
+    # Word prioritizes the theme over w:ascii and w:hAnsi on the same element.
+    fonts = font._element.rPr.rFonts
+    for key in ("asciiTheme", "hAnsiTheme"):
+        fonts.attrib.pop(qn("w:" + key), None)
+    if bold is not None:
+        font.bold = bold
+
+
+def format_source(doc, title, headings):
+    spec = typography(doc, title, headings)
+    set_font(doc.styles["Normal"].font, spec["body"])
+    set_font(doc.styles[HEADER].font, spec["byline"], False)
+    set_font(doc.styles[DECL].font, spec["body"], False)
+    for p, (name, size) in [(title, spec["title"]), *zip(headings, spec["sections"])]:
+        for run in p.runs:
+            if run.text.strip():
+                # Preserve explicit per-run fonts and sizes in the source.
+                set_font(run.font, (run.font.name or name, run.font.size or size), True)
+    return spec
+
+
+def write_byline(doc, data, spec, anchor=None):
     def paragraph():
         if anchor is None:
             return doc.add_paragraph()
         return anchor.insert_paragraph_before(style=HEADER)
 
+    def segment(p, text, superscript=False, bold=False):
+        run = p.add_run(text)
+        set_font(run.font, spec["byline"], bold)
+        run.font.superscript = superscript
+
     line = paragraph()
     for i, row in enumerate(data["authors"]):
-        line.add_run((", " if i else "") + row["display"])
-        line.add_run(row["marks"]).font.superscript = True
-    for item in data["affiliations"]:
+        segment(line, (", " if i else "") + row["display"])
+        if row["marks"]:
+            segment(line, row["marks"], superscript=True)
+    for item in data["byline_lines"]:
         line = paragraph()
         if item["mark"]:
-            line.add_run(item["mark"] + " ").font.superscript = True
-        line.add_run(item["unit"]["name_en"])
-    for note in data["notes"]:
-        paragraph().add_run(note)
+            segment(line, item["mark"], superscript=True)
+        if item["text"]:
+            segment(line, (" " if item["mark"] else "") + item["text"], bold=item.get("bold", False))
 
 
 def protected_paragraphs(doc):
@@ -94,13 +156,28 @@ def protected_paragraphs(doc):
 
 def declarations(data):
     mode = data["paper"]["contribution_style"]
+    # Legacy snapshots emitted a banner after every declaration heading.
+    legacy = "byline_lines" not in data
+    if not legacy and data["paper"].get("show_draft_banner", False):
+        yield PENDING
     for heading in SECTIONS:
         yield heading
-        yield PENDING
+        if legacy:
+            yield PENDING
+        elif heading != SECTIONS[0]:
+            yield "[Pending author confirmation]"
+        elif data["paper"]["blind_mode"] == "double_blind":
+            yield "[Withheld for blind review]"
         if heading == SECTIONS[0] and data["paper"]["blind_mode"] == "single_blind":
             for key in ("credit_list", "narrative"):
                 if mode in (key, "both"):
                     yield data[key]
+
+
+def generated_format(paragraphs):
+    """Track generated formatting only, not body edits or Word revision identifiers."""
+    return [[[r.font.name, r.font.size, r.bold, r.italic, r.font.superscript, r.underline]
+             for r in p.runs] for p in paragraphs if p.style.name in (HEADER, DECL)]
 
 
 def verify_generated(paragraphs, source, title):
@@ -115,13 +192,17 @@ def verify_generated(paragraphs, source, title):
     require(source.parent.name == "materials" and frozen.is_file(), message)
     try:
         old = json.loads(frozen.read_bytes())
-        header = old["header"].splitlines() if old["paper"]["blind_mode"] == "single_blind" else []
+        header = old.get("header_lines", old["header"].splitlines())
+        if old["paper"]["blind_mode"] == "double_blind":
+            header = []
         tail = list(declarations(old))
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError(message) from exc
     expected = [(title + 1 + i, HEADER, text) for i, text in enumerate(header)]
     expected.extend((len(paragraphs) - len(tail) + i, DECL, text) for i, text in enumerate(tail))
     require(marked == expected, message)
+    if "generated_format" in old:
+        require(generated_format(paragraphs) == old["generated_format"], message)
 
 
 def edit_blocks(doc, data, blind, source):
@@ -135,7 +216,7 @@ def edit_blocks(doc, data, blind, source):
     verify_generated(paragraphs, source, title)
     known = {x["full"] for x in data["authors"]}
     known.update(x["unit"]["name_en"] for x in data["affiliations"])
-    known.update(data["header"].splitlines())
+    known.update(filter(None, data["header"].splitlines()))
     # Only accept complete author lists, never substrings of scientific prose.
     identities = [x["full"] for x in data["authors"]]
     known.add(", ".join(identities))
@@ -182,14 +263,18 @@ def edit_blocks(doc, data, blind, source):
             ".//w:fldChar|.//w:instrText|.//w:fldSimple|.//w:sectPr|.//w:drawing|.//w:hyperlink|"
             ".//w:ins|.//w:del|.//w:bookmarkStart|.//w:footnoteReference|.//w:commentReference"),
             "Cannot replace paragraph containing a field or protected content")
+    headings = [p for p in paragraphs[i:] if p.text.strip().casefold() in
+                {"abstract", "introduction", "摘要", "引言"}]
+    spec = format_source(doc, paragraphs[title], headings)
     if not blind:
-        write_byline(doc, data, anchor)
+        write_byline(doc, data, spec, anchor)
     for p in remove:
         p._p.getparent().remove(p._p)
     for text in declarations(data):
         line = doc.add_paragraph(text, DECL)
-        if text in SECTIONS:
-            line.runs[0].bold = True
+        heading = text in SECTIONS
+        set_font(line.runs[0].font, spec["heading" if heading else "body"], heading)
+    return spec
 
 
 def blind_check(path, registry):
@@ -200,7 +285,7 @@ def blind_check(path, registry):
     for person in registry["authors"]:
         names = [person.get(k, "").strip() for k in ("first_name", "middle_name", "last_name")]
         tokens.extend([" ".join(filter(None, names)), *(person.get(k, "")
-                      for k in ("email", "orcid", "name_zh"))])
+                      for k in ("email", "orcid", "name_zh", "corresponding_address"))])
 
     def compact(value):
         return re.sub(r"\s+", "", value).casefold()
@@ -245,7 +330,7 @@ def generate(registry, paper, source, out):
     dump(private / "baseline.json", baseline)
     blind = paper["blind_mode"] == "double_blind"
     doc = Document(original)
-    edit_blocks(doc, data, blind, source)
+    spec = edit_blocks(doc, data, blind, source)
     if blind:
         for field in ("author", "last_modified_by", "keywords", "comments", "subject",
                       "title", "identifier", "category", "content_status"):
@@ -258,13 +343,15 @@ def generate(registry, paper, source, out):
     if blind:
         blind_check(candidate, registry)
     title = Document()
-    title.add_heading(paper["manuscript_title"], 0)
+    set_font(title.styles["Normal"].font, spec["body"])
+    heading = title.add_paragraph(paper["manuscript_title"])
+    set_font(heading.runs[0].font, spec["title"], True)
+    write_byline(title, data, spec)
     if paper.get("short_title"):
         title.add_paragraph(paper["short_title"])
-    write_byline(title, data)
     title.save(staging / "Title_Page.docx")
     for folder, name, content in [
-        (staging, "Cover_Letter_Snippet.md", paper["manuscript_title"] + "\n\n" + data["header"]),
+        (staging, "Cover_Letter_Snippet.md", paper["manuscript_title"] + "\n\n" + data["header"] + "\n\n" + PENDING),
         (private, "Portal_QuickCopy.md", data["portal"]),
         (private, "WeChat.txt", data["wechat"])]:
         (folder / name).write_text(content + "\n", encoding="utf-8")
@@ -272,7 +359,8 @@ def generate(registry, paper, source, out):
         writer = csv.writer(stream)
         for row in portal(data):
             writer.writerow(["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) else v for v in row])
-    data.update(source_sha256=baseline["sha256"], review=REVIEW,
+    data.update(generated_format=generated_format(doc.paragraphs),
+                source_sha256=baseline["sha256"], review=REVIEW,
                 materials_sha256={f.name: guard.digest(f) for f in staging.iterdir()})
     dump(private / "paper_authors_resolved.json", data)
     require(guard.digest(source) == baseline["sha256"], "Source changed during generation")

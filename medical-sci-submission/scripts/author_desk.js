@@ -71,7 +71,8 @@ async function saveRegistry(registry) {
 const unitFields = {name_en:"英文原文",department:"科室",hospital:"医院",university:"大学",
   city:"城市",province:"省",postal_code:"邮编",country:"国家",aliases_zh:"中文别名（逗号分隔）",notes:"备注"};
 const personFields = {first_name:"名",middle_name:"中间名",last_name:"姓",name_zh:"中文姓名",
-  degrees:"学位（逗号分隔）",email:"邮箱",orcid:"ORCID",initials_override:"自定义缩写",notes:"备注"};
+  degrees:"学位（逗号分隔）",email:"邮箱",orcid:"ORCID",
+  corresponding_address:"通讯地址（可选，默认当篇首挂单位）",initials_override:"自定义缩写",notes:"备注"};
 function registryView(people) {
   const key = people ? "authors" : "affiliations";
   const id = people ? "author_id" : "affiliation_id";
@@ -189,12 +190,13 @@ async function refresh() {
       add(line, "span", (i ? ", " : "") + row.display);
       add(line, "sup", row.marks);
     });
-    for (const item of data.affiliations) {
-      const unitLine = add(block, "div");
-      add(unitLine, "sup", item.mark);
-      add(unitLine, "span", " " + item.unit.name_en);
+    for (const item of data.byline_lines) {
+      const row = add(block, "div");
+      if (item.mark) add(row, "sup", item.mark);
+      if (!item.text) add(row, "br");
+      else add(row, item.bold ? "strong" : "span", (item.mark ? " " : "") + item.text);
     }
-    for (const note of data.notes) add(block, "div", note);
+    if (paper.show_draft_banner) add(block, "small", "文末显示草稿待确认提示");
     for (const [key, title] of Object.entries({credit_list:"CRediT 建议",
       narrative:"自然段建议", portal:"门户速填", wechat:"微信核对"})) {
       add(right, "h3", title);
@@ -219,9 +221,11 @@ function paperView() {
   const options = group(left), preset = paper.journal_preset;
   input(options, "审稿 ", paper, "blind_mode", refresh, ["single_blind","double_blind"]);
   input(options, "贡献 ", paper, "contribution_style", refresh, ["credit_list","narrative","both"]);
-  input(options, "上标 ", preset, "affiliation_style", refresh, ["numeric","alpha"]);
+  input(options, "上标 ", preset, "affiliation_style", refresh, ["alpha","numeric"]);
   input(options, "署名 ", preset, "name_style", refresh, ["full","initials"]);
   input(options, "隐藏唯一共用机构上标", preset, "hide_single_affiliation", refresh);
+  paper.show_draft_banner ??= false;
+  input(options, "主稿显示草稿提示", paper, "show_draft_banner", refresh);
   add(left, "h3", "拖动作者行排序");
   const seats = paper.authors;
   const picker = add(left, "select");

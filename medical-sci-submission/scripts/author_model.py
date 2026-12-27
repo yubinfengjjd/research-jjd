@@ -12,7 +12,8 @@ PENDING = "Draft pending author confirmation"
 CHECKS = ["Substantial contribution", "Drafting or critical revision",
           "Final approval", "Accountability"]
 DEFAULT_PAPER = dict(manuscript_title="", short_title="", blind_mode="single_blind",
-                     journal_preset=dict(affiliation_style="numeric", name_style="full",
+                     show_draft_banner=False,
+                     journal_preset=dict(affiliation_style="alpha", name_style="full",
                                          hide_single_affiliation=False),
                      contribution_style="both", authors=[])
 
@@ -51,7 +52,7 @@ def validate_registry(registry):
         require(unit.get("name_en", "").strip(), "Missing name_en")
         strings(unit.get("aliases_zh", []), "aliases_zh")
     for person in people.values():
-        text_fields(person, "first_name middle_name last_name name_zh email orcid initials_override notes")
+        text_fields(person, "first_name middle_name last_name name_zh email orcid initials_override corresponding_address notes")
         require(any(person.get(k, "").strip() for k in ("first_name", "last_name", "name_zh")),
                 "Missing author name")
         strings(person.get("degrees", []), "degrees")
@@ -90,6 +91,7 @@ def resolve(registry, paper):
     require(paper.get("blind_mode") in ("double_blind", "single_blind"), "Check blind_mode")
     require(paper.get("contribution_style") in ("credit_list", "narrative", "both"),
             "Check contribution_style")
+    require(isinstance(paper.get("show_draft_banner", False), bool), "Check show_draft_banner")
     preset = paper.get("journal_preset")
     require(isinstance(preset, dict) and preset.get("affiliation_style") in ("numeric", "alpha")
             and preset.get("name_style") in ("full", "initials")
@@ -129,7 +131,7 @@ def resolve(registry, paper):
     collisions = Counter(x["initials"].casefold() for x in rows)
     names = Counter(x["full"].casefold() for x in rows)
     hide = len(labels) == 1 and preset["hide_single_affiliation"] and all(x["ids"] for x in rows)
-    credit, prose, notes = [], [], []
+    credit, prose, contacts = [], [], []
     for i, row in enumerate(rows, 1):
         seat = row["seat"]
         name = row["full"]
@@ -141,18 +143,28 @@ def resolve(registry, paper):
         row["display"] = name if preset["name_style"] == "full" else row["initials"]
         marks = [] if hide else [labels[x] for x in row["ids"]]
         if seat["co_first"]:
-            marks.append("†")
+            marks.append("#")
         if seat["corresponding"]:
             marks.append("*")
-            notes.append(f"* Correspondence · {name} · {row['person'].get('email') or '[pending]'}")
+            person = row["person"]
+            address = person.get("corresponding_address", "").strip()
+            if not address and row["ids"]:
+                address = units[row["ids"][0]]["name_en"].strip()
+            if not address:
+                todo.append(f"{seat['author_id']} · correspondence address")
+            email = person.get("email", "").strip() or "[pending]"
+            address = address.rstrip(".") or "[pending]"
+            contacts.append(f"{name}, {address}. E-mail: {email}")
         row["marks"] = ",".join(marks)
         roles = ", ".join(row["roles"]) or "[roles pending]"
         credit.append(f"{row['initials']}: {roles}.")
         prose.append(f"The proposed roles for {name} include {roles}.")
+    notes = []
     if any(x["co_first"] for x in order.values()):
-        notes.insert(0, "† Proposed equal first authorship")
-    notes.append(PENDING)
-    return dict(paper=paper, authors=rows, notes=notes, todo=todo,
+        notes.append("# The authors made equal contributions to the work.")
+    if contacts:
+        notes.append("* Corresponding author")
+    return dict(paper=paper, authors=rows, notes=notes, contacts=contacts, todo=todo,
                 affiliations=[dict(unit=units[k], mark="" if hide else v) for k, v in labels.items()],
                 credit_list="\n".join(credit), narrative=" ".join(prose),
                 draft_pending_author_confirmation=True)

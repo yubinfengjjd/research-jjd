@@ -53,6 +53,165 @@ class Desk(unittest.TestCase):
         import author_desk
         return author_desk.generate(self.registry, self.paper, self.source, self.out)
 
+    def test_new_order_and_fonts(self):
+        from author_model import DEFAULT_PAPER
+        self.paper["journal_preset"] = DEFAULT_PAPER["journal_preset"].copy()
+        self.registry["affiliations"].append(dict(affiliation_id="y", name_en="Synthetic Lab"))
+        self.registry["authors"][0].update(corresponding_address="Fixture Avenue")
+        self.paper["authors"][0].update(co_first=True, affiliations_override=["z", "y"])
+        self.doc.save(self.source)
+        result = self.generate()
+        for file in ("Manuscript.docx", "Title_Page.docx"):
+            doc = Document(result / "materials" / file)
+            lines = doc.paragraphs
+            self.assertEqual([p.text for p in lines[1:9]], [
+                "Fixture Xzeroa,b,#,*", "# The authors made equal contributions to the work.",
+                "* Corresponding author", "", "a Synthetic Unit", "b Synthetic Lab",
+                "Corresponding author:", "Fixture Xzero, Fixture Avenue. E-mail: x@example.test"])
+            self.assertTrue(lines[7].runs[0].bold)
+            for i in (1, 2, 3, 5, 6):
+                run = lines[i].runs[1 if i == 1 else 0]
+                self.assertTrue(run.font.superscript)
+                self.assertEqual(run.font.name, "Arial")
+                self.assertEqual(run.font.size.pt, 11)
+            self.assertFalse(lines[1].runs[0].font.superscript)
+            self.assertEqual(lines[0].runs[0].font.size.pt, 16)
+            if file == "Manuscript.docx":
+                for style in ("Author Desk Byline", "Author Desk Declaration"):
+                    self.assertEqual(doc.styles[style].font.name, "Arial")
+
+    def test_banner_opt_in(self):
+        from author_model import PENDING
+        self.doc.save(self.source)
+        version = self.generate()
+        self.source = version / "materials/Manuscript.docx"
+        self.assertNotIn(PENDING, [p.text for p in Document(self.source).paragraphs])
+        self.paper["show_draft_banner"] = True
+        updated = Document(self.generate() / "materials/Manuscript.docx")
+        self.assertIn(PENDING, [p.text for p in updated.paragraphs])
+
+    def test_blind_address(self):
+        self.registry["authors"][0]["corresponding_address"] = "Fixture Avenue"
+        self.paper["blind_mode"] = "double_blind"
+        self.doc.sections[0].footer.paragraphs[0].text = "Fixture Avenue"
+        self.doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.generate()
+
+    def test_theme_fallback_and_inheritance(self):
+        from docx.shared import Pt
+        self.doc.paragraphs[0].style = "Title"
+        self.doc.paragraphs[3].style = "Heading 1"
+        for explicit in (False, True):
+            if explicit:
+                self.doc.styles["Normal"].font.name = "Times New Roman"
+                self.doc.styles["Normal"].font.size = Pt(13)
+                self.doc.paragraphs[0].runs[0].font.name = "Georgia"
+                self.doc.paragraphs[0].runs[0].font.size = Pt(18)
+                self.doc.styles["Heading 1"].font.name = "Verdana"
+                self.doc.styles["Heading 1"].font.size = Pt(17)
+            self.doc.save(self.source)
+            version = self.generate()
+            for file in ("Manuscript.docx", "Title_Page.docx"):
+                doc = Document(version / "materials" / file)
+                normal = doc.styles["Normal"].font
+                self.assertEqual(normal.size.pt, 13 if explicit else 12)
+                self.assertEqual(normal.name, "Times New Roman" if explicit else "Arial")
+                title = doc.paragraphs[0].runs[0]
+                self.assertEqual(title.font.size.pt, 18 if explicit else 16)
+                self.assertEqual(title.font.name, "Georgia" if explicit else "Arial")
+                self.assertTrue(title.bold)
+                self.assertEqual(doc.paragraphs[1].runs[0].font.name, normal.name)
+                for p in doc.paragraphs:
+                    if p.text in ("Abstract", "Author Contributions", "Funding", "Competing Interests"):
+                        run = p.runs[0]
+                        self.assertEqual(run.font.size.pt, 17 if explicit else 15)
+                        self.assertTrue(run.bold)
+                        fonts = run._r.rPr.rFonts
+                        for attr in ("ascii", "hAnsi"):
+                            self.assertEqual(fonts.get(qn("w:" + attr)), "Verdana" if explicit else "Arial")
+                            self.assertIsNone(fonts.get(qn("w:" + attr + "Theme")))
+
+    def test_numeric_multiple_contacts_and_missing(self):
+        from author_model import resolve
+        self.registry["affiliations"].append(dict(affiliation_id="y", name_en="Synthetic Lab"))
+        self.registry["authors"].append(dict(author_id="other", first_name="Other", last_name="Fixture",
+                                             corresponding_address="Example Square.", email="o@example.test"))
+        self.paper["authors"][0]["affiliations_override"] = ["y", "z"]
+        self.paper["authors"].append(dict(author_id="other", corresponding=True, co_first=False))
+        self.doc.save(self.source)
+        version = self.generate()
+        doc = Document(version / "materials/Manuscript.docx")
+        texts = [p.text for p in doc.paragraphs]
+        self.assertEqual(texts[1], "Fixture Xzero1,2,*, Other Fixture*")
+        self.assertEqual(texts[2:9], ["* Corresponding author", "", "1 Synthetic Lab", "2 Synthetic Unit",
+                                      "Corresponding author:", "Fixture Xzero, Synthetic Lab. E-mail: x@example.test",
+                                      "Other Fixture, Example Square. E-mail: o@example.test"])
+        self.assertEqual(texts[9], "Abstract")
+        self.registry["authors"][1].update(email="", corresponding_address="")
+        data = resolve(self.registry, self.paper)
+        self.assertIn("other · correspondence address", data["todo"])
+        self.assertIn("other · correspondence email", data["todo"])
+        self.assertIn("[pending]. E-mail: [pending]", data["contacts"][1])
+        self.paper["authors"][0]["corresponding"] = False
+        self.paper["authors"][1]["corresponding"] = False
+        self.assertFalse(resolve(self.registry, self.paper)["contacts"])
+        self.paper["show_draft_banner"] = "false"
+        with self.assertRaises(ValueError):
+            resolve(self.registry, self.paper)
+
+    def test_format_only_edit_blocked(self):
+        self.doc.save(self.source)
+        self.source = self.generate() / "materials/Manuscript.docx"
+        doc = Document(self.source)
+        doc.paragraphs[1].runs[0].bold = True
+        doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "Manual review"):
+            self.generate()
+
+    def test_legacy_frozen_export(self):
+        from author_model import PENDING, resolve
+        from author_package import HEADER, DECL, SECTIONS
+        from docx.enum.style import WD_STYLE_TYPE
+        legacy = self.root / "legacy"
+        (legacy / "private").mkdir(parents=True)
+        (legacy / "materials").mkdir()
+        old = resolve(self.registry, self.paper)
+        old["header"] = "\n".join(["Fixture Xzero1,*", "1 Synthetic Unit",
+                                   "* Correspondence · Fixture Xzero · x@example.test", PENDING])
+        snapshot = legacy / "private/paper_authors_resolved.json"
+        snapshot.write_text(json.dumps(old), encoding="utf-8")
+        before = snapshot.read_bytes()
+        for style in (HEADER, DECL):
+            self.doc.styles.add_style(style, WD_STYLE_TYPE.PARAGRAPH)
+        self.doc.paragraphs[1].text = "Fixture Xzero1,*"
+        self.doc.paragraphs[1].style = HEADER
+        self.doc.paragraphs[2].text = "1 Synthetic Unit"
+        self.doc.paragraphs[2].style = HEADER
+        anchor = self.doc.paragraphs[3]
+        for text in old["header"].splitlines()[2:]:
+            anchor.insert_paragraph_before(text, HEADER)
+        for section in SECTIONS:
+            self.doc.add_paragraph(section, DECL)
+            self.doc.add_paragraph(PENDING, DECL)
+            if section == SECTIONS[0]:
+                for key in ("credit_list", "narrative"):
+                    self.doc.add_paragraph(old[key], DECL)
+        self.source = legacy / "materials/Manuscript.docx"
+        self.doc.save(self.source)
+        for mode in ("single_blind", "double_blind"):
+            self.paper["blind_mode"] = mode
+            doc = Document(self.generate() / "materials/Manuscript.docx")
+            texts = [p.text for p in doc.paragraphs]
+            self.assertNotIn(PENDING, texts)
+            self.assertEqual(texts.count("Corresponding author:"), int(mode == "single_blind"))
+            self.assertEqual(texts.count("Author Contributions"), 1)
+            self.assertEqual(snapshot.read_bytes(), before)
+        self.doc.paragraphs[1].text = "Manual correction"
+        self.doc.save(self.source)
+        with self.assertRaisesRegex(ValueError, "Manual review"):
+            self.generate()
+
     def test_field_overlap_blocks(self):
         citation(self.byline)
         self.doc.save(self.source)
