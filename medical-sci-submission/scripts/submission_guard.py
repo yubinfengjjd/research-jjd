@@ -13,6 +13,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+AI_REVIEW = ("Check target journal requirements for generative AI disclosure and confirm actual use "
+             "of AI tools with the authors. Include only if required or requested and author-confirmed.")
 KINDS = {"manuscript", "title_page", "statements", "cover_letter", "checklist",
          "figure", "attachment", "changes", "requirements", "pending"}
 EXTENSIONS = {".docx", ".pdf", ".md", ".txt", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".eps", ".svg", ".xlsx"}
@@ -210,7 +212,7 @@ def assess(record):
         allowed = {"pass", "not_applicable"} if key == "word_refresh" else {"pass"}
         if checks.get(key) not in allowed:
             gaps.append("acceptance_missing:" + key)
-    return {"status": "draft" if gaps else "pending_author", "gaps": gaps,
+    return {"status": "draft" if gaps else "pending_author", "gaps": gaps, "todo": [AI_REVIEW],
             "scope": "record completeness only; facts, source authority and human approval are not authenticated"}
 
 

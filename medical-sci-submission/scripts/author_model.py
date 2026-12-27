@@ -2,6 +2,8 @@
 from collections import Counter
 import re
 
+from submission_guard import AI_REVIEW
+
 ROLES = [
     "Conceptualization", "Data curation", "Formal analysis", "Funding acquisition",
     "Investigation", "Methodology", "Project administration", "Resources", "Software",
@@ -97,7 +99,7 @@ def resolve(registry, paper):
             and preset.get("name_style") in ("full", "initials")
             and isinstance(preset.get("hide_single_affiliation"), bool), "Check journal_preset")
     order = index(paper.get("authors"), "author_id")
-    rows, labels, todo = [], {}, []
+    rows, labels, todo = [], {}, [AI_REVIEW]
     if not order:
         todo.append("Select authors")
     if not paper.get("manuscript_title", "").strip():

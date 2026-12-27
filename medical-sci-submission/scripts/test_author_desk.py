@@ -53,6 +53,18 @@ class Desk(unittest.TestCase):
         import author_desk
         return author_desk.generate(self.registry, self.paper, self.source, self.out)
 
+    def test_ai_checklist_only(self):
+        self.doc.save(self.source)
+        result = self.generate()
+        data = json.loads((result / "private/paper_authors_resolved.json").read_text(encoding="utf-8"))
+        import submission_guard
+        self.assertIn(submission_guard.assess({})["todo"][0], data["todo"])
+        self.assertRegex(" ".join(data["todo"]), "journal.*generative AI.*actual use")
+        for path in (result / "materials").iterdir():
+            text = (" ".join(p.text for p in Document(path).paragraphs)
+                    if path.suffix == ".docx" else path.read_text(encoding="utf-8"))
+            self.assertNotRegex(text, r"(?i)\bAI\b|artificial intelligence")
+
     def test_new_order_and_fonts(self):
         from author_model import DEFAULT_PAPER
         self.paper["journal_preset"] = DEFAULT_PAPER["journal_preset"].copy()
@@ -386,6 +398,34 @@ class Desk(unittest.TestCase):
         self.doc.save(self.source)
         with self.assertRaisesRegex(ValueError, "Manual review"):
             self.generate()
+
+    def test_protected_byline_content(self):
+        for tag in ("m:oMath", "w:ins", "w:del", "w:commentReference", "w:commentRangeStart"):
+            with self.subTest(tag=tag):
+                node = OxmlElement(tag)
+                self.byline._p.append(node)
+                self.doc.save(self.source)
+                original = self.source.read_bytes()
+                with self.assertRaisesRegex(ValueError, "protected content"):
+                    self.generate()
+                self.assertEqual(original, self.source.read_bytes())
+                self.byline._p.remove(node)
+
+    def test_legacy_table_preserved_and_declarations_portrait(self):
+        from docx.enum.section import WD_ORIENT
+        from docx.shared import Cm, Pt
+        section = self.doc.add_section()
+        section.orientation = WD_ORIENT.LANDSCAPE
+        section.page_width, section.page_height = Cm(29.7), Cm(21)
+        table = self.doc.add_table(rows=1, cols=2, style="Table Grid")
+        table.cell(0, 0).paragraphs[0].add_run("Legacy").font.size = Pt(7)
+        self.doc.save(self.source)
+        original = self.source.read_bytes()
+        doc = Document(self.generate() / "materials/Manuscript.docx")
+        self.assertEqual(original, self.source.read_bytes())
+        self.assertEqual(doc.tables[0]._tbl.xml, table._tbl.xml)
+        self.assertEqual(doc.sections[-1].orientation, WD_ORIENT.PORTRAIT)
+        self.assertEqual(doc.sections[-2].orientation, WD_ORIENT.LANDSCAPE)
 
     def test_field_overlap_blocks(self):
         citation(self.byline)

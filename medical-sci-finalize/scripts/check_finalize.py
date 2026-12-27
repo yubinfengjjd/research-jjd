@@ -238,7 +238,75 @@ def table_presentation_warnings(table, key):
     return warnings
 
 
-def check_document(path, model, kind):
+def section_map(doc, kind, errors):
+    sections = list(doc.sections)
+    mapping = {}
+    index = 0
+    for node in doc.element.body:
+        if node.tag == qn('w:sectPr'):
+            continue
+        mapping[node] = sections[index]
+        if node.xpath('./w:pPr/w:sectPr'):
+            index += 1
+    for sec in sections:
+        wide = sec.orientation == build.WD_ORIENT.LANDSCAPE
+        w, h = (29.7, 21) if wide else (21, 29.7)
+        if abs(sec.page_width.cm-w) > .01 or abs(sec.page_height.cm-h) > .01:
+            errors.append(kind+' page must be A4 with matching orientation')
+        margins = (sec.top_margin, sec.bottom_margin, sec.left_margin, sec.right_margin)
+        if any(v is None or not build.Cm(2).twips <= v.twips <= build.Cm(2.54).twips for v in margins):
+            errors.append(kind+' page margins outside 2.0–2.54 cm')
+        nodes = [node for node, owner in mapping.items() if owner is sec]
+        if not any(n.tag == qn('w:tbl') or n.xpath('.//w:t|.//w:drawing|.//m:t') for n in nodes):
+            errors.append(kind+' empty section')
+        if wide and sum(n.tag == qn('w:tbl') for n in nodes) != 1:
+            errors.append(kind+' landscape section must contain exactly one table')
+    return mapping
+
+
+def check_rules(table, label, shading, errors):
+    def matches(parent, name, attrs):
+        node = parent.find(qn('w:'+name)) if parent is not None else None
+        return node is not None and all(node.get(qn('w:'+k)) == str(v) for k, v in attrs.items())
+
+    def enabled(row, name):
+        flags = row._tr.xpath('./w:trPr/w:'+name)
+        return bool(flags) and flags[0].get(qn('w:val'), '1') not in ('0', 'off', 'false')
+
+    props = table._tbl.tblPr
+    borders = props.find(qn('w:tblBorders'))
+    margins = props.find(qn('w:tblCellMar'))
+    if not matches(props, 'tblLayout', dict(type='fixed')):
+        errors.append(f'Table {label}: fixed layout required')
+    if any(not matches(borders, edge, attrs) for edge, attrs in build.table_rules(shading).items()):
+        errors.append(f'Table {label}: incorrect table borders')
+    for side in ('top', 'left', 'bottom', 'right'):
+        if not (matches(margins, side, dict(type='dxa')) and
+                70 <= int(margins.find(qn('w:'+side)).get(qn('w:w'), 0)) <=
+                (80 if side in ('top', 'bottom') else 100)):
+            errors.append(f'Table {label}: incorrect {side} cell margin')
+    for i, row in enumerate(table.rows):
+        if not enabled(row, 'cantSplit' if i else 'tblHeader'):
+            errors.append(f'Table {label}: missing row pagination setting at row {i+1}')
+        fill = build.row_fill(i, len(table.rows)-1, shading)
+        for cell in row.cells:
+            props = cell._tc.tcPr
+            lines = props.find(qn('w:tcBorders'))
+            if (lines is not None if i else
+                    not matches(lines, 'bottom', build.HEADER_RULE) or len(lines) != 1):
+                errors.append(f'Table {label}: incorrect cell borders at row {i+1}')
+            bg = props.find(qn('w:shd'))
+            if (bg is not None if not fill else not matches(props, 'shd', dict(fill=fill))):
+                errors.append(f'Table {label}: incorrect shading at row {i+1}')
+            p = cell.paragraphs[0]
+            align = build.cell_alignment(doc_paragraph_text(p)) if i else build.WD_ALIGN_PARAGRAPH.CENTER
+            if p.alignment != align or not matches(props, 'vAlign', dict(val='center')):
+                errors.append(f'Table {label}: incorrect alignment at row {i+1}')
+            if any(r.text and (r.font.name != 'Arial' or r.font.size is None) for r in p.runs):
+                errors.append(f'Table {label}: incorrect font at row {i+1}')
+
+
+def check_document(path, model, kind, shading=True):
     errors, warnings = [], []
     doc = Document(path)
     texts = [doc_paragraph_text(p) for p in doc.paragraphs]
@@ -249,6 +317,8 @@ def check_document(path, model, kind):
     cap_key = 'figure_captions' if kind == 'main' else 'supp_captions'
     information = []
     body = list(doc.element.body)
+    owners = section_map(doc, kind, errors)
+    landscape_nodes = set()
     def check_caption(p, source, notes=False):
         end = 0 if notes else build.caption_title_end(source)
         expected = rendered_text(source[:end])
@@ -279,8 +349,8 @@ def check_document(path, model, kind):
             picture = shape._inline.getparent().getparent().getparent()
             if body.index(p._p) != body.index(picture)+1:
                 errors.append(f'{kind} figure {key} caption must follow picture')
-            if abs(shape.width.cm-14.6) > .1:
-                errors.append(f'{kind} figure {key} width differs from 14.6 cm')
+            if abs(shape.width.cm-build.usable_width(owners[picture]).cm) > .01:
+                errors.append(f'{kind} figure {key} width differs from text area')
             from PIL import Image
             with Image.open(expected_figs[key]) as image:
                 ratio = image.height/image.width
@@ -316,6 +386,8 @@ def check_document(path, model, kind):
         source = model['table_captions'][key]; end = build.caption_title_end(source)
         if index == 1:
             check_caption(paragraph, source[:end])
+            if not paragraph.paragraph_format.keep_with_next:
+                errors.append(f'Table {label}: caption must stay with table')
         elif caption:
             errors.append(f'Table {label}: expected one empty paragraph between blocks')
         if index == count and source[end:]:
@@ -326,7 +398,25 @@ def check_document(path, model, kind):
                 check_caption(Paragraph(node, doc), source[end:], notes=True)
         headers, rows = source_blocks[key][index-1]
         columns = [[rendered_text(t, decode_escapes=True) for t in col] for col in zip(headers,*rows)]
-        layout, widths = build.table_layout(columns, build.Cm(14.6).pt)
+        sec = owners[table._tbl]
+        wide = len(headers) >= build.WIDE_COLUMNS
+        if wide != (sec.orientation == build.WD_ORIENT.LANDSCAPE):
+            errors.append(f'Table {label}: wrong section orientation')
+        if wide:
+            landscape_nodes.add(table._tbl)
+            if index == 1:
+                landscape_nodes.add(previous)
+                if owners[previous] is not sec:
+                    errors.append(f'Table {label}: caption outside landscape section')
+                if kind == 'supp' and body.index(previous) == 2:
+                    landscape_nodes.add(body[0])
+                    if owners[body[0]] is not sec:
+                        errors.append('Supplementary heading isolated on title page')
+            if index == count and source[end:]:
+                landscape_nodes.add(table._tbl.getnext())
+                if owners.get(table._tbl.getnext()) is not sec:
+                    errors.append(f'Table {label}: notes outside landscape section')
+        layout, widths = build.table_layout(columns, build.usable_width(sec).pt)
         layout = dict(table=key, **layout); layouts.append(layout)
         if count > 1:
             layout.update(block=index, blocks=count)
@@ -340,11 +430,10 @@ def check_document(path, model, kind):
                  for p in c.paragraphs for r in p.runs if r.text and r.font.size is not None]
         sizes += [int(x.get(qn('w:val')))/2 for x in table._tbl.xpath('.//m:r/w:rPr/w:sz')]
         if not sizes or set(sizes) != {layout['font_size_pt']}:
-            errors.append(f'Table {key}: body font must use measured 8/7.5/7/6.5 pt step')
+            errors.append(f'Table {key}: font must follow column count')
         if [c.width.twips for c in table.columns] != [w.twips for w in widths]:
             errors.append(f'Table {key}: column width differs from measured layout')
-        if abs(sum(c.width.cm for c in table.columns)-14.6) > .02:
-            errors.append(f'Table {key}: width differs from 14.6 cm')
+        check_rules(table, label, shading, errors)
         total = table._tbl.tblPr.find(qn('w:tblW'))
         if total is None or total.get(qn('w:type')) != 'dxa' or int(total.get(qn('w:w'))) != sum(w.twips for w in widths):
             errors.append(f'Table {key}: total width mismatch')
@@ -357,22 +446,16 @@ def check_document(path, model, kind):
                     wrap = paragraph._p.xpath('./w:pPr/w:wordWrap')
                     if not wrap or wrap[0].get(qn('w:val')) != '1':
                         errors.append(f'Table {key}: word-internal wrapping must be allowed')
-        if table._tbl.xpath('.//w:cantSplit'): errors.append(f'Table {key}: rows must allow cross-page splitting')
-        if not table.rows[0]._tr.xpath('./w:trPr/w:tblHeader'):
-            errors.append(f'Table {key}: repeated header missing')
     for key,tables in grouped.items():
         count = len(source_blocks[key])
         if len(tables) != count:
             expected_count = 'single' if count == 1 else str(count)
             errors.append(f'{kind} table {key}: expected {expected_count} w:tbl, found {len(tables)}')
     if '(continued)' in joined: errors.append(kind+' continued table markers forbidden')
-    if len(doc.sections) != 1 or doc.element.xpath('.//w:pgSz[@w:orient="landscape"]'):
-        errors.append(kind+' must have one portrait section')
-    for sec in doc.sections:
-        if abs(sec.page_width.cm-21) > .01 or abs(sec.page_height.cm-29.7) > .01:
-            errors.append(kind+' page must be A4 portrait')
-        if any(abs(v.cm-3.2) > .01 for v in (sec.top_margin, sec.bottom_margin, sec.left_margin, sec.right_margin)):
-            errors.append(kind+' page margins differ from 3.2 cm')
+    for node, sec in owners.items():
+        if (sec.orientation == build.WD_ORIENT.LANDSCAPE and node not in landscape_nodes
+                and node.xpath('.//w:t|.//w:drawing|.//m:t')):
+            errors.append(kind+' unrelated content in landscape section')
     if doc.element.xpath('.//w:lnNumType'): errors.append(kind+' line numbering must be absent')
     for rel in doc.part.rels.values():
         if rel.reltype.endswith(('/footer', '/header')):
@@ -439,7 +522,8 @@ def check_document(path, model, kind):
                 text((event['runin'] + ': ' if event.get('runin') else '') + event['text'])
             else: asset(event['family'],event['key'])
     else:
-        text('Supplementary material',16); text('')
+        text(build.SUPPLEMENT_TITLE,16)
+        if expected_figs or table_keys: text('')
         ordered = [('figure',k) for k in sorted(expected_figs,key=lambda k:int(k[1:]))]
         ordered += [('table',k) for k in table_keys]
         for family,key in ordered:
@@ -471,14 +555,14 @@ def check_document(path, model, kind):
             'figures':len(doc.inline_shapes),'tables':len(doc.tables),'paragraphs':len(texts)}
 
 
-def check_assembly(root, output=None, version=1, name=None):
+def check_assembly(root, output=None, version=1, name=None, shading=True):
     root = Path(root).resolve(); output = Path(output) if output else root/'05_final'; name = name or root.name
     model = build.project_model(root)
     results, errors, warnings = {}, [], list(model['warnings']); information = []
     for kind,suffix in [('main','Manuscript'),('supp','Supplementary')]:
         path = output/f'{name}_{suffix}_v{version}.docx'
         if not path.is_file(): errors.append('Missing output: '+str(path)); continue
-        r = check_document(path,model,kind); results[kind] = r
+        r = check_document(path,model,kind,shading); results[kind] = r
         errors += r['errors']; warnings += r['warnings']; information += r['information']
     declared = {}
     config = root/'writing-limits.json'
@@ -551,6 +635,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--project-root', type=Path); p.add_argument('--output-dir', type=Path)
     p.add_argument('--version', type=int, default=1); p.add_argument('--name')
+    p.add_argument('--no-table-shading', action='store_true', help='Expect only three table rules')
     p.add_argument('--before', type=Path); p.add_argument('--after', type=Path)
     p.add_argument('--protected-json', type=Path, help='JSON list of exact terms/evidence strings or a relative-file mapping')
     p.add_argument('--edit-mode', choices=('strict', 'structural'), default='strict',
@@ -586,7 +671,7 @@ def main():
         elif args.before:
             result = compare_paths(args.before, args.after, protected, args.changes)
         elif args.project_root:
-            result = check_assembly(args.project_root, args.output_dir, args.version, args.name)
+            result = check_assembly(args.project_root, args.output_dir, args.version, args.name, not args.no_table_shading)
         else: raise ValueError('Choose --project-root assembly check or --before/--after comparison')
     except (ValueError, OSError, KeyError) as e:
         result = {'errors': [str(e)]}

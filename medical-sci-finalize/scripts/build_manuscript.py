@@ -16,6 +16,7 @@ import re
 import zipfile
 
 from docx import Document
+from docx.enum.section import WD_ORIENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -27,7 +28,10 @@ SECTIONS = ('Introduction', 'Methods', 'Results', 'Discussion')
 CITE_RE = re.compile(r'\b(PMID|DOI|URL|arXiv):\s*(10\.[^\s;)\]}>]+|https?://[^\s;)\]}>]+|\d{4}\.\d{4,5}(?:v\d+)?|\d+)', re.I)
 MATH_RE = re.compile(r'\\\((.*?)\\\)|\\\[(.*?)\\\]|\$([^$\n]+)\$', re.S)
 MD_ESCAPE_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\]\\^_`{|}~])')
-TABLE_MIN_FONT_PT = 6.5
+TABLE_MIN_FONT_PT = 7.5
+WIDE_COLUMNS = 11
+SUPPLEMENT_TITLE = 'Supplementary Material'
+CELL_MARGIN = 80  # 4 pt in twips
 
 
 def read(path):
@@ -343,7 +347,7 @@ def new_document():
     doc = Document()
     sec = doc.sections[0]
     sec.page_width, sec.page_height = Cm(21), Cm(29.7)
-    sec.top_margin = sec.bottom_margin = sec.left_margin = sec.right_margin = Cm(3.2)
+    sec.top_margin = sec.bottom_margin = sec.left_margin = sec.right_margin = Cm(2.2)
     for name, size, bold in (('Normal', 12, False), ('Title', 16, True),
                              ('Heading 1', 15, True), ('Heading 2', 12, True),
                              ('Heading 3', 12, True), ('Caption', 12, False)):
@@ -458,17 +462,13 @@ def add_markdown(doc, text, skip_top=True, on_paragraph=None):
 
 
 def table_plan(columns, available):
-    """One table; reduce font to 6.5 pt, then permit word-internal wrapping."""
-    budget = math.floor(available*20 + 1e-7)
-    for size in (8, 7.5, 7, TABLE_MIN_FONT_PT):
-        word, content = column_width_requirements(columns, size)
-        if sum(word) <= budget:
-            return dict(size=size)
-    return dict(size=TABLE_MIN_FONT_PT)
+    """Point size depends on column count, including when words need wrapping."""
+    n = len(columns)
+    return dict(size=9 if n <= 5 else 8.5 if n <= 7 else 8 if n <= 9 else TABLE_MIN_FONT_PT)
 
 
 def proportional_widths(columns, available, size):
-    """Full 14.6 cm grid; keep measured word floors, distribute remainder by content."""
+    """Full section grid; keep measured word floors, distribute remainder by content."""
     word, content = column_width_requirements(columns, size)
     budget = round(available*20)
     if sum(word) > budget:
@@ -561,7 +561,7 @@ def table_wrap_warning(layout):
     details = '; '.join(f'column {c["column"]} ({c["header"]}): '+', '.join(c['samples'][:3])
                         for c in layout['word_wrap_columns'])
     block = f' block {layout["block"]}' if 'block' in layout else ''
-    return f'Table {layout["table"]}{block}: estimated word-internal wrapping at 6.5 pt; '+details
+    return f'Table {layout["table"]}{block}: estimated word-internal wrapping at {layout["font_size_pt"]} pt; '+details
 
 
 def table_blocks(text, key):
@@ -599,20 +599,74 @@ def table_blocks(text, key):
     return parsed
 
 
-def add_table(doc, key, model, warnings=None, information=None, layouts=None):
+def usable_width(section):
+    return Length(section.page_width - section.left_margin - section.right_margin)
+
+
+def start_content(doc, wide=False):
+    """Reuse the asset separator as the section break. Never append an empty final section."""
+    sec = doc.sections[-1]
+    if not wide and sec.orientation != WD_ORIENT.LANDSCAPE:
+        return
+    body = doc.element.body
+    # A leading wide supplement includes its heading on the same page.
+    if len(body) > 1 and not (len(body) == 3 and doc.paragraphs[0].text == SUPPLEMENT_TITLE):
+        if body[-2].tag == qn('w:p') and not body[-2].xpath('.//w:t|.//w:drawing|.//m:t'):
+            body.remove(body[-2])
+        sec = doc.add_section()
+        doc.paragraphs[-1].paragraph_format.line_spacing = Pt(1)
+    sec.orientation = WD_ORIENT.LANDSCAPE if wide else WD_ORIENT.PORTRAIT
+    sec.page_width, sec.page_height = (Cm(29.7), Cm(21)) if wide else (Cm(21), Cm(29.7))
+
+
+def cell_alignment(text):
+    numeric = re.fullmatch(r'(?:[\d\s.,%<>=≤≥±+−–—:;()/\[\]*-]|[Ee][+-]?\d+|CI|to)+', text, re.I)
+    return (WD_ALIGN_PARAGRAPH.RIGHT if numeric and re.search(r'\d', text)
+            else WD_ALIGN_PARAGRAPH.LEFT)
+
+
+def row_fill(index, count, shading):
+    if shading:
+        if index == 0:
+            return 'F1F5F9'
+        if count >= 6 and index % 2 == 0:
+            return 'F8FAFC'
+
+
+def property_node(parent, tag, **attrs):
+    node = OxmlElement('w:'+tag)
+    for key, value in attrs.items():
+        node.set(qn('w:'+key), str(value))
+    parent.append(node)
+    return node
+
+
+def table_rules(shading):
+    heavy = dict(val='single', sz=12, color='1F2937')
+    none = dict(val='none')
+    light = dict(val='single', sz=2, color='E5E7EB')
+    return dict(top=heavy, left=none, bottom=heavy, right=none,
+                insideH=light if shading else none, insideV=none)
+
+
+HEADER_RULE = dict(val='single', sz=6, color='1F2937')
+
+
+def add_table(doc, key, model, warnings=None, information=None, layouts=None, shading=True):
     parsed = table_blocks(read(model['tables'][key]), key)
     results = []
     for index, (headers, rows) in enumerate(parsed, 1):
         if index > 1:
             add_blank(doc)
+        start_content(doc, len(headers) >= WIDE_COLUMNS)
         results.append(_add_table_block(doc, key, model, headers, rows, warnings,
-                                       information, layouts, index, len(parsed)))
+                                       information, layouts, index, len(parsed), shading))
     return results[0] if len(results) == 1 else results
 
 
-def _add_table_block(doc, key, model, headers, rows, warnings, information, layouts, index, total):
+def _add_table_block(doc, key, model, headers, rows, warnings, information, layouts, index, total, shading):
     columns = [[cell_display(t) for t in col] for col in zip(headers, *rows)]
-    layout, widths = table_layout(columns, Cm(14.6).pt)
+    layout, widths = table_layout(columns, usable_width(doc.sections[-1]).pt)
     layout = dict(table=key, **layout)
     if total > 1:
         layout.update(block=index, blocks=total)
@@ -626,18 +680,38 @@ def _add_table_block(doc, key, model, headers, rows, warnings, information, layo
         warnings.append(table_wrap_warning(layout))
     caption = model['table_captions'][key]; end = caption_title_end(caption)
     if index == 1:
-        add_caption(doc, caption, title_only=True)
-    table = doc.add_table(rows=1, cols=len(headers)); table.style = 'Table Grid'
+        add_caption(doc, caption, title_only=True).paragraph_format.keep_with_next = True
+    table = doc.add_table(rows=1, cols=len(headers))
     table.autofit = False
     tbl_width = table._tbl.tblPr.find(qn('w:tblW')); tbl_width.set(qn('w:type'), 'dxa')
     tbl_width.set(qn('w:w'), str(sum(w.twips for w in widths)))
+    props = table._tbl.tblPr
+    borders = property_node(props, 'tblBorders')
+    props.insert_element_before(borders, 'w:tblLayout')
+    for edge, attrs in table_rules(shading).items():
+        property_node(borders, edge, **attrs)
+    margins = property_node(props, 'tblCellMar')
+    props.insert_element_before(margins, 'w:tblLook')
+    for side in ('top', 'left', 'bottom', 'right'):
+        property_node(margins, side, type='dxa', w=CELL_MARGIN)
     for column, width in zip(table.columns, widths): column.width = width
     repeat = OxmlElement('w:tblHeader'); table.rows[0]._tr.get_or_add_trPr().append(repeat)
     for row_index, values in enumerate([headers, *rows]):
-        cells = table.rows[0].cells if row_index == 0 else table.add_row().cells
-        # No cantSplit and no paragraph keepNext: allow natural cross-page rows.
-        for cell, value, width in zip(cells, values, widths):
-            cell.width = width; paragraph = cell.paragraphs[0]
+        row = table.rows[0] if row_index == 0 else table.add_row()
+        if row_index:
+            property_node(row._tr.get_or_add_trPr(), 'cantSplit')
+        fill = row_fill(row_index, len(rows), shading)
+        for cell, value, width, column in zip(row.cells, values, widths, columns):
+            cell.width = width
+            props = cell._tc.get_or_add_tcPr()
+            if not row_index:
+                property_node(property_node(props, 'tcBorders'), 'bottom', **HEADER_RULE)
+            if fill:
+                property_node(props, 'shd', val='clear', fill=fill)
+            property_node(props, 'vAlign', val='center')
+            paragraph = cell.paragraphs[0]
+            paragraph.alignment = (cell_alignment(column[row_index]) if row_index
+                                   else WD_ALIGN_PARAGRAPH.CENTER)
             paragraph.paragraph_format.line_spacing = 1
             paragraph.paragraph_format.keep_with_next = False
             paragraph.paragraph_format.keep_together = False
@@ -656,13 +730,14 @@ def _add_table_block(doc, key, model, headers, rows, warnings, information, layo
 
 
 def add_figure(doc, key, path, caption, process, warnings=None):
+    start_content(doc)
     path = Path(path)   # TIFF 直接嵌入（python-docx 支持 TIFF；不再转换 PNG）
     p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.line_spacing = 1
     p.paragraph_format.keep_with_next = False
     p.paragraph_format.keep_together = False
     p.paragraph_format.page_break_before = False
-    drawing = p.add_run().add_picture(str(path), width=Cm(14.6))
+    drawing = p.add_run().add_picture(str(path), width=usable_width(doc.sections[-1]))
     drawing._inline.docPr.set('name', 'Figure '+key)
     drawing._inline.docPr.set('descr', caption.split('. ', 1)[0])
     add_caption(doc, caption)
@@ -733,7 +808,7 @@ def write_process_lists(process, candidates, layouts):
     (process/'表格断行清单.md').write_text('\n'.join(lines)+'\n', encoding='utf-8')
 
 
-def build(root, version=1, kind='both', output_dir=None, day=None, name=None, update_tracking=True):
+def build(root, version=1, kind='both', output_dir=None, day=None, name=None, update_tracking=True, shading=True):
     root = Path(root).resolve(); day = day or date.today().isoformat()
     date.fromisoformat(day)
     if version < 1: raise ValueError('version must be positive')
@@ -757,6 +832,8 @@ def build(root, version=1, kind='both', output_dir=None, day=None, name=None, up
         add_heading(doc, '[Authors]', 10)
         doc.add_paragraph('[Affiliations]'); doc.add_paragraph('[Corresponding author]')
         for event in assembly_events(model):
+            if event['type'] in ('heading', 'paragraph'):
+                start_content(doc)
             if event['type'] == 'blank': add_blank(doc)
             elif event['type'] == 'heading': add_heading(doc, event['text'], event['size'])
             elif event['type'] == 'paragraph':
@@ -768,24 +845,24 @@ def build(root, version=1, kind='both', output_dir=None, day=None, name=None, up
                     gap.font.name = 'Arial'; gap.font.size = Pt(12); gap.bold = False
                 add_inline(p, event['text'])
             elif event['family'] == 'table':
-                add_table(doc, event['key'], model, warnings, information, layouts)
+                add_table(doc, event['key'], model, warnings, information, layouts, shading)
             else:
                 key = event['key']
                 add_figure(doc, key, model['figures'][key], model['figure_captions'][key], process, warnings)
         docs[output/f'{name}_Manuscript_v{version}.docx'] = stable_save(doc, output)
     if kind in ('both', 'supp'):
-        doc = new_document(); add_heading(doc, 'Supplementary material', 16)
+        doc = new_document(); add_heading(doc, SUPPLEMENT_TITLE, 16)
         for key in sorted(model['supp_figures'], key=lambda x: int(x[1:])):
             if doc.element.body[-2].tag != qn('w:p') or doc.paragraphs[-1].text: add_blank(doc)
             add_figure(doc, key, model['supp_figures'][key], model['supp_captions'][key], process, warnings)
             add_blank(doc)
         for key in sorted((x for x in model['tables'] if x.startswith('S')), key=lambda x: int(x[1:])):
             if doc.element.body[-2].tag != qn('w:p') or doc.paragraphs[-1].text: add_blank(doc)
-            add_table(doc, key, model, warnings, information, layouts); add_blank(doc)
+            add_table(doc, key, model, warnings, information, layouts, shading); add_blank(doc)
         docs[output/f'{name}_Supplementary_v{version}.docx'] = stable_save(doc, output)
     # Build both in memory before publishing either.
     for path, data in docs.items(): archive_write(path, data, root, day)
-    manifest = dict(version=version, kind=kind, source=str(root), output=str(output),
+    manifest = dict(table_shading=shading, version=version, kind=kind, source=str(root), output=str(output),
                     figures=list(model['figures']), supp_figures=list(model['supp_figures']),
                     tables=list(model['tables']), citation_candidates=model['references'], table_layouts=layouts, warnings=warnings, information=information,
                     outputs={p.name: sha(p) for p in docs})
@@ -805,10 +882,11 @@ def main():
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--name'); parser.add_argument('--date')
     parser.add_argument('--no-update-tracking', action='store_true')
+    parser.add_argument('--no-table-shading', action='store_true', help='Use only three table rules')
     args = parser.parse_args()
     try:
         result = build(args.project_root, args.version, args.kind, args.output_dir, args.date,
-                       args.name, not args.no_update_tracking)
+                       args.name, not args.no_update_tracking, not args.no_table_shading)
         print(json.dumps(result, ensure_ascii=False, indent=2)); return 0
     except (ValueError, OSError) as e:
         print(json.dumps({'errors': [str(e)]}, ensure_ascii=False)); return 1

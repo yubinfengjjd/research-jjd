@@ -10,7 +10,7 @@
 
 - 一个技能两个阶段，pipeline 第 11 步；先组装，再润色英文、重建 Word。
 - 两份成品：主稿和补充材料。主稿四行占位，Abstract/Keywords/Highlights，Introduction、Methods、Results、Discussion，主图表及其注释；附图附表及其注释进补充材料。
-- **当前以批次 #10 为准**：主图主表置于首次引用所属（子）节末；单表不拆，缩字至 6.5 pt，仍超词宽则允许词内断行并 WARN；标题全部 Normal + 直接格式，无大纲级别；统一空段落；不输出 References。单节 A4 纵向、Arial 单倍、无行号页码和图满宽保持。细则见 journal-style.md。
+- 主图主表置于首次引用所属（子）节末，标题全部 Normal + 直接格式，无大纲级别，统一空段落，不输出 References。现行页面、三线表字号、分节和图宽按 [Word 版式](journal-style.md) 执行。
 - PMID/DOI/URL/arXiv 正文标识不变；现有本地书目字段与缺口进入过程目录的参考文献候选清单，不进入成品 WARN。只从已有核查表取元数据。
 - 英文包括正文、摘要、关键词、Highlights、全部图注与表注；中文及双语对照不改。
 - 改前归档，清稿覆盖，逐段修改记录、需作者裁决清单，词数相对改前 ±10% 并满足既定绝对目标。

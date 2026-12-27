@@ -9,6 +9,7 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from docx import Document
+from docx.enum.section import WD_ORIENT
 from docx.enum.style import WD_STYLE_TYPE
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
@@ -344,6 +345,7 @@ def edit_blocks(doc, data, blind, source):
     for p in remove:
         require(p._p not in protected and not p._p.xpath(
             ".//w:fldChar|.//w:instrText|.//w:fldSimple|.//w:sectPr|.//w:drawing|.//w:hyperlink|"
+            ".//m:oMath|.//w:commentRangeStart|.//w:commentRangeEnd|.//w:moveFrom|.//w:moveTo|"
             ".//w:ins|.//w:del|.//w:bookmarkStart|.//w:footnoteReference|.//w:commentReference"),
             "Cannot replace paragraph containing a field or protected content")
     headings = [p for p in paragraphs[i:] if p.text.strip().casefold() in
@@ -353,6 +355,11 @@ def edit_blocks(doc, data, blind, source):
         write_byline(doc, data, spec, anchor)
     for p in remove:
         p._p.getparent().remove(p._p)
+    # Keep new declarations off a final landscape table without restyling the source.
+    if doc.sections[-1].orientation == WD_ORIENT.LANDSCAPE:
+        section = doc.add_section()
+        section.orientation = WD_ORIENT.PORTRAIT
+        section.page_width, section.page_height = section.page_height, section.page_width
     for text in declarations(data):
         line = doc.add_paragraph(text, DECL)
         heading = text in SECTIONS
