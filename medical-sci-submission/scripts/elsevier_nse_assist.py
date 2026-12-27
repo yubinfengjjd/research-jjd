@@ -11,7 +11,7 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from author_model import require
-from portal_bundle import SLOTS, check_id, read, validate
+from portal_bundle import SLOTS, check_draft_id, read, validate
 
 # Read only the current submission form. Never accept selectors or code from the payload.
 SNAPSHOT = r"""(() => {
@@ -47,15 +47,34 @@ SNAPSHOT = r"""(() => {
  const active = visible('[aria-current=step]');
  const journal = text(one(visible('[aria-label="Journal" i],[aria-label="Journal name" i],.journal-name')));
  const buttons = visible('button,a,[role=button]');
- const hazard = visible('h1,h2,h3,[role=alert],legend,label').map(label).join('\n');
+ // Read instructions and accessible names, never manuscript values or menu options.
+ const hints = [];
+ function inspect(e) {
+   if (e.matches('script,style,template,[role=listbox],[role=option]')) return;
+   hints.push(e.getAttribute('aria-label') || '', e.getAttribute('title') || '');
+   for (const attr of ['aria-labelledby','aria-describedby']) {
+     for (const id of (e.getAttribute(attr) || '').split(/\s+/).filter(Boolean))
+       hints.push(text(document.getElementById(id)));
+   }
+   if (e.matches('input,textarea,select,[role=textbox],[contenteditable=true]')) return;
+   for (const child of e.childNodes) {
+     if (child.nodeType===3) hints.push(child.textContent);
+     else if (child.nodeType===1 && shown(child)) inspect(child);
+   }
+ }
+ inspect(main);
+ const hazard = clean([...hints,...visible('h1,h2,h3,[role=alert],legend').map(label),
+                       ...visible('button,[role=button]').flatMap(e=>[text(e),label(e)])].join(' '));
+ if (/\b(?:start|create|begin|initiate)\s+(?:a\s+)?(?:new\s+)?(?:submission|draft)\b|\bnew submission\b/.test(hazard))
+   return null;
  const lists = visible('[role=listbox]');
  const state = {url:location.href, page_id, step, done, journal, journal_id:route[1], draft_id:route[2],
    logged_in:buttons.some(e=>/^(sign out|log out|logout)$/.test(label(e))),
-   login:!!visible('input[type=password]').length || /sign in|log in/.test(hazard),
-   registration:/registration|register|create (an )?account/.test(hazard),
-   verification:/captcha|verify|verification/.test(hazard) ||
+   login:!!visible('input[type=password]').length || /\b(?:sign|log)[ -]?in\b/.test(hazard),
+   registration:/\b(?:registration|register|sign[ -]?up|create (an )?account)\b/.test(hazard),
+   verification:/\b(?:captcha|verify|verification|authenticate|one.time code)\b/.test(hazard) ||
      !!visible('iframe[src*="captcha" i],input[autocomplete=one-time-code],.g-recaptcha').length,
-   terms:/\bterms\b|user agreement|i (agree|accept|declare|certify)|no competing interests/.test(hazard),
+   terms:/\bterms\b|user agreement|\b(i|you) (agree|accept|declare|certify|consent)|no competing interests/.test(hazard),
    pending:!!visible('[aria-invalid=true],[aria-busy=true]',main).length ||
      (step!==8 && !!visible('input[type=checkbox],[role=checkbox],input[type=radio],[role=radio]',main).length),
    ambiguous:lists.length>1 || !!visible('[role=alert],[role=dialog],dialog[open]').length ||
@@ -71,7 +90,8 @@ SNAPSHOT = r"""(() => {
    funding:'funding',classifications:'classifications',data_answer:'data availability',
    data_reason:'reason',data_statement:'data availability statement',field:'field',
    continue:'save and continue'};
- const controls = all('button,input,textarea,[role=combobox]',main)
+ const controls = all('button,input,textarea,select,[role=button],[role=combobox],[role=textbox],[role=switch],'+
+                      '[role=spinbutton],[role=slider],[contenteditable=true]',main)
     .filter(e=>e.type==='file' || (shown(e) && !['password','hidden'].includes(e.type)));
  if (controls.some(e=>e.tagName==='BUTTON' && /^(submit|confirm and submit|agree|accept)\b/.test(clean(text(e)))))
    return null;
@@ -94,6 +114,14 @@ SNAPSHOT = r"""(() => {
      if (state.dropdown) state.ambiguous=true;
      state.dropdown=k;
    }
+ }
+ // Unknown questions can silently submit a default answer even when untouched.
+ for (const e of controls) {
+   if (e.disabled || e.readOnly || e.getAttribute('aria-disabled')==='true') continue;
+   if ((e.tagName==='BUTTON' || e.getAttribute('role')==='button') &&
+       !e.getAttribute('aria-haspopup') && !e.hasAttribute('aria-pressed') &&
+       !/^(yes|no)$|\bfunder\b|\bfunding\b|\bgrant\b|\?$/.test(label(e))) continue;
+   if (!Object.values(state.controls).some(c=>c.id===e.id)) state.pending=true;
  }
  if (list) {
    state.list_id=list.id;
@@ -152,7 +180,7 @@ def authorize(args, payload, start, end):
             re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", args.page),
             "Specify the authorized local page")
     require(1 <= start <= end <= 7 and payload["confirmed"] is True, "Check scope and facts")
-    check_id(payload["draft_id"])
+    check_draft_id(payload["draft_id"])
 
 
 def guard(session, state, step, writing=False):
@@ -181,6 +209,9 @@ def guard(session, state, step, writing=False):
     if writing:
         require(actual == step and page == PAGES[step-1] and step not in done,
                 "Cannot write here")
+        require(all(c["kind"] == ("click" if k == "continue" else CONTROLS[step].get(k))
+                    for k, c in state["controls"].items()),
+                "Question belongs to another step")
     else:
         require(actual == step or (session.advancing == step and actual == step + 1)
                 or (step == 7 and actual == 8), "Unexpected navigation")
@@ -465,7 +496,7 @@ def main(argv=None):
         data = validate(read(args.payload), args.payload.resolve().parent)
         if args.draft_id is not None:
             require(data["draft_id"] in (None, args.draft_id), "Cannot change bound draft")
-            data["draft_id"] = check_id(args.draft_id)
+            data["draft_id"] = check_draft_id(args.draft_id)
         if args.dry_run:
             print("Offline plan:", ", ".join(PAGES[start-1:end]))
             return 0

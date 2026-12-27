@@ -1,6 +1,7 @@
 """Synthetic fixtures only. No browser, account, or registry discovery."""
 import json
 import io
+import shutil
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 import subprocess
@@ -9,6 +10,41 @@ import unittest
 from unittest.mock import patch
 
 from author_model import DEFAULT_PAPER, ROLES
+
+
+# Run the actual read-only expression on synthetic DOM nodes. No portal or browser.
+DOM = r"""
+const input = JSON.parse(require('fs').readFileSync(0,'utf8'));
+const location = new URL(input.url), getComputedStyle = () => ({visibility:'visible'});
+function node(tag, innerText='', attrs={}) {
+  return {tagName:tag.toUpperCase(), innerText, id:'', ...attrs,
+    getAttribute:k=>attrs[k]??null, hasAttribute:k=>k in attrs,
+    getClientRects:()=>[1], querySelectorAll:()=>[],
+    childNodes:[{nodeType:3,textContent:innerText}], nodeType:1,
+    matches:s=>s.split(',').some(k=>k===tag || k==='[id]' && attrs.id ||
+      k==='[role='+attrs.role+']' && attrs.role)};
+}
+const titles=['Article type','Files','Metadata','Authors','Funding','Classifications','Data'];
+const progress=titles.slice(0,input.step-1).map(t=>node('li',t+' Done'));
+const children=[node('h1',titles[input.step-1]),node('button','Save and continue',{id:'continue'})];
+for(const [id,value] of Object.entries(input.fields)) {
+  const menu=id==='article-type';
+  children.push(node(menu?'button':'textarea',value,{id,value,'aria-label':id.replace('-',' '),
+    'aria-haspopup':menu?'listbox':null}));
+}
+if(input.extra) children.push(node(...input.extra));
+const main=node('main');
+main.childNodes=children;
+main.querySelectorAll=s=>children.filter(e=>e.matches(s));
+const document={querySelectorAll(s){
+  if(s.startsWith('main,')) return [main];
+  if(s.startsWith('nav li')) return progress;
+  if(s.startsWith('[aria-label="Journal"')) return [node('span','Example Journal')];
+  if(s.startsWith('button,a,')) return [node('button','Sign out'),...main.querySelectorAll(s)];
+  return main.querySelectorAll(s);
+}};
+console.log(JSON.stringify(SNAPSHOT));
+"""
 
 
 def fixture(root, count=8):
@@ -62,6 +98,98 @@ class Portal(unittest.TestCase):
                          ["04_Manuscript.docx", "05_Declaration_of_Interest.pdf"])
         with self.assertRaises(ValueError):
             self.build()
+
+    def run_dom(self, data, step=5, extra=None, draft="d1", appear=1):
+        import elsevier_nse_assist as cli
+        browser = FakeOrca(dict(data, draft_id=draft), step)
+        browser.url = "https://submit.editorialmanager.com/EXAMPLE/submissions/" + draft
+        browser.fields.update({"article-type": "Article", "keywords": data["keywords"]})
+        keys = {1: ["article-type"], 3: ["title", "abstract", "keywords"], 5: ["funding"]}[step]
+        run = subprocess.run
+        snapshots = {}
+
+        def transport(argv, **kwargs):
+            if cli.SNAPSHOT not in argv or browser.step != step:
+                return browser.call(argv, **kwargs)
+            browser.reads += 1
+            sample = json.dumps(dict(url=browser.url, step=step, extra=extra if browser.reads >= appear else None,
+                                     fields={k: browser.fields[k] for k in keys}))
+            if sample not in snapshots:
+                program = DOM.replace("SNAPSHOT", argv[argv.index("--expression")+1])
+                result = run(["node", "-e", program], input=sample, capture_output=True,
+                             encoding="utf8", check=True, timeout=10)
+                snapshots[sample] = json.loads(result.stdout)
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"result": snapshots[sample]}))
+
+        args = ["--payload", str(self.out / "portal_payload.json"), "--page", "fixture",
+                "--step", str(step), "--authorized", "--draft-id", draft]
+        with patch.object(subprocess, "run", transport), redirect_stderr(io.StringIO()):
+            try:
+                code = cli.main(args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, browser.actions, browser.reads
+
+    @unittest.skipUnless(shutil.which("node"), "Node required to execute SNAPSHOT")
+    def test_dom_prompts_block_before_writes(self):
+        data = self.build()
+        for extra in (["p", "By clicking Save and continue, you agree to the Terms of Use."],
+                      ["button", "Verify identity"], ["button", "Next", {"aria-label": "Register"}],
+                      ["button", "Verify identity", {"aria-label": "Next"}], ["p", "Please sign in"]):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_dom(data, extra=extra)[:2], (2, []))
+        self.assertEqual(self.run_dom(data, extra=["p", "Accept Terms of Use"], appear=5)[:2],
+                         (2, ["funding"]))
+        self.assertEqual(self.run_dom(data, extra=["button", "Verify identity"], appear=3),
+                         (2, [], 3))
+
+    @unittest.skipUnless(shutil.which("node"), "Node required to execute SNAPSHOT")
+    def test_dom_unknown_questions(self):
+        data = self.build()
+        for tag in ("select", "input", "textarea"):
+            extra = [tag, "No", {"aria-label": "Is this research funded?", "value": "No"}]
+            with self.subTest(tag=tag):
+                self.assertEqual(self.run_dom(data, extra=extra)[:2], (2, []))
+        for extra in (["button", "Link funder"], ["button", "No", {"aria-pressed": "true"}],
+                      ["textarea", "", {"id": "title", "aria-label": "Title"}]):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_dom(data, extra=extra)[:2], (2, []))
+
+    @unittest.skipUnless(shutil.which("node"), "Node required to execute SNAPSHOT")
+    def test_dom_draft_binding(self):
+        self.config.pop("draft_id")
+        data = self.build()
+        new = ["p", "Start a new submission"]
+        with self.subTest(route="new"):
+            self.assertEqual(self.run_dom(data, 1, new, "new"), (2, [], 0))
+        with self.subTest(route="d1"):
+            self.assertEqual(self.run_dom(data, 1, new)[:2], (2, []))
+        self.assertEqual(self.run_dom(data, 1)[:2], (0, ["continue"]))
+
+    def test_reserved_draft_in_config(self):
+        for value in ("new", "NEW", "create", "new-submission"):
+            with self.subTest(value=value), patch.dict(self.config, draft_id=value):
+                with self.assertRaises(ValueError):
+                    self.build()
+                self.assertFalse(self.out.exists())
+
+    def test_reserved_draft_in_payload(self):
+        import elsevier_nse_assist as cli
+        data = self.build()
+        payload = self.out / "portal_payload.json"
+        payload.write_text(json.dumps(dict(data, draft_id="new")), encoding="utf8")
+        with patch.object(subprocess, "run") as run, redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as stopped:
+                cli.main(["--payload", str(payload), "--page", "fixture", "--authorized", "--step", "1"])
+            self.assertEqual(stopped.exception.code, 2)
+            run.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node required to execute SNAPSHOT")
+    def test_dom_normal_funding_and_manuscript_values(self):
+        self.config["abstract"] = "We verify identity using terms from the registration records."
+        data = self.build()
+        self.assertEqual(self.run_dom(data)[:2], (0, ["funding", "continue"]))
+        self.assertEqual(self.run_dom(data, 3)[:2], (0, ["continue"]))
 
     def test_over_limit(self):
         self.config["data_statement"] += "x"

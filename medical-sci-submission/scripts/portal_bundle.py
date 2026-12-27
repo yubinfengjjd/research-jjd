@@ -73,6 +73,12 @@ def check_id(value):
     return value
 
 
+def check_draft_id(value):
+    require(not re.fullmatch(r"(?:new|create|start)(?:[-_]?(?:submission|draft))?",
+                             check_id(value), re.I), "An existing draft is required")
+    return value
+
+
 def validate(data, root=None):
     """Shared preflight for preparation, offline planning and assisted reads."""
     require(data["version"] == 1 and data["confirmed"] is True, "Confirm all facts first")
@@ -80,7 +86,7 @@ def validate(data, root=None):
         check_text(data[key])
     check_id(data["journal_id"])
     if data["draft_id"] is not None:
-        check_id(data["draft_id"])
+        check_draft_id(data["draft_id"])
     require(len(data["data_statement"]) <= 200, "Data statement exceeds 200 characters")
     require((data["data_answer"], data["data_reason"]) == ("No", "Other"),
             "Only confirmed No / Other supported")
