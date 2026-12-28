@@ -15,6 +15,10 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
+pytestmark = pytest.mark.slow
+
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = SKILL_ROOT / 'scripts'
 SYNTH_DIR = SKILL_ROOT / 'assets' / 'synthetic'
