@@ -133,20 +133,32 @@ class CitationAuditTests(unittest.TestCase):
 
     def test_missing_abstract_emits_abstract_unavailable(self):
         self.router = lambda request: FakeResponse(europe_result(abstractText=""))
-        report = self._run(["PMID:12345678"], "PASS")
+        report = self._run(["PMID:12345678"], "MANUAL_REVIEW")
         citation = report["citations"][0]
         self.assertEqual("ABSTRACT_UNAVAILABLE", citation["status"])
         self.assertIn("ABSTRACT_UNAVAILABLE", [risk["code"] for risk in citation["risks"]])
+        self.assertEqual("MANUAL_REVIEW", report["overall_status"])
+        self.assertEqual(1, report["exit_code"])
+
+    def test_abstract_unavailable_propagates_to_overall_gate(self):
+        self.router = lambda request: FakeResponse(europe_result(abstractText=""))
+        report = self._run(["PMID:12345678"], "MANUAL_REVIEW")
+        self.assertNotEqual("PASS", report["status"])
+        self.assertNotEqual(0, report["summary"]["exit_code"])
+        self.assertEqual("MANUAL_REVIEW", report["summary"]["status"])
 
     def test_doi_quotes_slash_and_special_characters_and_crossref_agent(self):
         doi = "DOI:10.5555/a/b?x=1&y=2"
 
         def route(request):
             if "europepmc" in request.full_url:
-                self.assertNotIn("SRC:MED", request.full_url)
-                self.assertIn("10.5555%2Fa%2Fb%3Fx%3D1%26y%3D2", request.full_url)
+                expected = (
+                    audit.EUROPE_PMC_SEARCH
+                    + "?query=DOI:%2210.5555%2Fa%2Fb%3Fx%3D1%26y%3D2%22&resultType=core&format=json"
+                )
+                self.assertEqual(expected, request.full_url)
                 return FakeResponse(json.dumps({"hitCount": 0, "resultList": {"result": []}}))
-            self.assertEqual(audit.EDITORIAL_QA_USER_AGENT, request.get_header("User-agent"))
+            self.assertEqual("EditorialQA/1.0 (mailto:editorial-qa@local)", request.get_header("User-agent"))
             self.assertIn("10.5555%2Fa%2Fb%3Fx%3D1%26y%3D2", request.full_url)
             return FakeResponse(json.dumps({"message": {"title": ["Posted work"], "type": "posted-content"}}))
 
@@ -167,6 +179,40 @@ class CitationAuditTests(unittest.TestCase):
         self.router = route
         report = self._run(["DOI:10.5555/retracted"], "BLOCKER")
         self.assertIn("RETRACTION", [risk["code"] for risk in report["citations"][0]["risks"]])
+
+    def test_crossref_top_level_updated_by_retraction_is_blocker(self):
+        def route(request):
+            if "europepmc" in request.full_url:
+                return FakeResponse(json.dumps({"hitCount": 0, "resultList": {"result": []}}))
+            return FakeResponse(
+                json.dumps({"message": {"updated-by": [{"type": "retraction", "id": "10.5555/ret"}]}})
+            )
+
+        self.router = route
+        report = self._run(["DOI:10.5555/top-level-retraction"], "BLOCKER")
+        citation = report["citations"][0]
+        self.assertEqual("BLOCKER", citation["status"])
+        self.assertIn("RETRACTION", [risk["code"] for risk in citation["risks"]])
+
+    def test_europe_doi_preprint_pub_types_and_ppr_source_are_explicit_risks(self):
+        def route(request):
+            if "europepmc" in request.full_url:
+                return FakeResponse(
+                    europe_result(
+                        source="PPR",
+                        pubTypeList={"pubType": ["Preprint", "preprint-removal"]},
+                        abstractText="Preprint abstract.",
+                    )
+                )
+            return FakeResponse(json.dumps({"message": {"title": ["Preprint work"], "type": "journal-article"}}))
+
+        self.router = route
+        report = self._run(["DOI:10.5555/preprint"], "PASS")
+        citation = report["citations"][0]
+        self.assertEqual("PREPRINT_UNREVIEWED", citation["status"])
+        self.assertIn("PREPRINT_UNREVIEWED", [risk["code"] for risk in citation["risks"]])
+        self.assertEqual(["Preprint", "preprint-removal"], citation["metadata"]["pub_types"])
+        self.assertEqual("PPR", citation["metadata"]["source"])
 
     def test_arxiv_is_preprint_unreviewed(self):
         atom = """

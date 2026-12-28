@@ -19,7 +19,7 @@ import pathlib
 DEFAULT_TIMEOUT = 30
 DEFAULT_RETRIES = 2
 ABSTRACT_LIMIT = 1000
-EDITORIAL_QA_USER_AGENT = "EditorialQA/1.0"
+EDITORIAL_QA_USER_AGENT = "EditorialQA/1.0 (mailto:editorial-qa@local)"
 AUDIT_USER_AGENT = EDITORIAL_QA_USER_AGENT
 
 EUROPE_PMC_SEARCH = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
@@ -292,6 +292,8 @@ def _record_metadata(record, identifier):
         "year": record.get("pubYear") or record.get("firstPublicationDate"),
         "doi": _text(record.get("doi")),
         "pmid": _text(record.get("pmid") or record.get("id")),
+        "source": _text(record.get("source") or record.get("sourceId")),
+        "pub_types": _pub_types(record),
     }
     return metadata
 
@@ -321,6 +323,8 @@ def _europe_risks(record):
     risks = []
     seen = set()
     values = _pub_types(record) + _comment_types(record)
+    source_values = [record.get("source"), record.get("sourceId"), record.get("src")]
+    values.extend(value for value in source_values if value is not None)
     for value in values:
         normalized = str(value).casefold()
         risk = None
@@ -331,6 +335,17 @@ def _europe_risks(record):
                 "EXPRESSION_OF_CONCERN",
                 "BLOCKER",
                 "The source records an expression of concern",
+                "Europe PMC",
+            )
+        elif (
+            "preprint" in normalized
+            or normalized.strip() in ("ppr", "src:ppr")
+            or "src:ppr" in normalized
+        ):
+            risk = _risk(
+                "PREPRINT_UNREVIEWED",
+                "MAJOR_RISK",
+                "Europe PMC identifies this work as an unreviewed preprint",
                 "Europe PMC",
             )
         elif "erratum" in normalized or "correction" in normalized:
@@ -442,6 +457,23 @@ def _crossref_risks(message):
             seen.add(code)
             risks.append(_risk(code, severity, text, "Crossref"))
 
+    updated_by = message.get("updated-by", [])
+    if isinstance(updated_by, dict):
+        updated_by = [updated_by]
+    if isinstance(updated_by, list):
+        for update in updated_by:
+            if isinstance(update, dict):
+                kind = _text(update.get("type") or update.get("label") or update.get("relationship"))
+            else:
+                kind = _text(update)
+            normalized = kind.casefold()
+            if "retract" in normalized:
+                add("RETRACTION", "BLOCKER", "Crossref updated-by identifies a retraction")
+            elif "erratum" in normalized or "correct" in normalized:
+                add("ERRATUM", "MAJOR_RISK", "Crossref updated-by identifies a correction or erratum")
+            elif kind:
+                add("UPDATED_BY", "MAJOR_RISK", "Crossref reports an updated-by relation")
+
     update_to = message.get("update-to", [])
     if isinstance(update_to, dict):
         update_to = [update_to]
@@ -477,7 +509,7 @@ def _crossref_risks(message):
 def _doi_europe_audit(identifier, timeout, retries):
     doi = identifier.split(":", 1)[1]
     encoded_doi = urllib.parse.quote(doi, safe="")
-    url = EUROPE_PMC_SEARCH + "?query=DOI:" + encoded_doi + "&resultType=core&format=json"
+    url = EUROPE_PMC_SEARCH + "?query=DOI:%22" + encoded_doi + "%22&resultType=core&format=json"
     response = _fetch(url, timeout, retries)
     if response["body"] is None:
         europe_payload = None
@@ -547,7 +579,9 @@ def _doi_europe_audit(identifier, timeout, retries):
 
     abstract, truncated = _truncate_abstract(abstract)
     status = _status_from_risks(risks, "VERIFIED")
-    if status != "BLOCKER" and any(risk["code"] == "POSTED_CONTENT" for risk in risks):
+    if status != "BLOCKER" and any(
+        risk["code"] in ("POSTED_CONTENT", "PREPRINT_UNREVIEWED") for risk in risks
+    ):
         status = "PREPRINT_UNREVIEWED"
     return {
         "id": identifier,
@@ -628,10 +662,15 @@ def audit_citations(identifiers, pending_claims=None, output_dir=".", timeout=DE
 
     blocker_count = sum(1 for record in records if record["status"] == "BLOCKER")
     not_found_count = sum(1 for record in records if record["status"] == "NOT_FOUND")
+    manual_review_count = sum(
+        1 for record in records if record["status"] in ("ABSTRACT_UNAVAILABLE", "MANUAL_REVIEW", "NEEDS_REVIEW")
+    )
     if blocker_count:
         overall_status = "BLOCKER"
     elif not_found_count:
         overall_status = "NOT_FOUND"
+    elif manual_review_count:
+        overall_status = "MANUAL_REVIEW"
     else:
         overall_status = "PASS"
     counts = {}
@@ -640,14 +679,14 @@ def audit_citations(identifiers, pending_claims=None, output_dir=".", timeout=DE
     report = {
         "status": overall_status,
         "overall_status": overall_status,
-        "exit_code": 2 if overall_status in ("BLOCKER", "NOT_FOUND") else 0,
+        "exit_code": 2 if overall_status in ("BLOCKER", "NOT_FOUND") else (1 if overall_status == "MANUAL_REVIEW" else 0),
         "source_mode": source_mode,
         "citations": records,
         "pending_claims": pending_claims,
         "counts": counts,
         "summary": {
             "status": overall_status,
-            "exit_code": 2 if overall_status in ("BLOCKER", "NOT_FOUND") else 0,
+            "exit_code": 2 if overall_status in ("BLOCKER", "NOT_FOUND") else (1 if overall_status == "MANUAL_REVIEW" else 0),
             "total": len(records),
             "blockers": blocker_count,
             "not_found": not_found_count,
