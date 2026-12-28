@@ -4,5 +4,5 @@
   "path": "skills/anti-defensive-writing",
   "installed_date": "2026-11-08",
   "upstream_skill_sha256": "6f072e66f6adf813bc1b4291754f2bc07ed4e65a398359844e97bfa215a1c28e",
-  "upstream_unmodified": true
+  "upstream_unmodified": false
 }

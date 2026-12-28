@@ -44,9 +44,8 @@
 ## 2. 量的定义
 | 量 | 定义 | 拟合 / 估计分区 | 评估分区 | 分组变量 | 尺度 | 出处 |
 |---|---|---|---|---|---|---|
-| q（水肿负荷） | 三个水肿概念 logit 的未加权均值 | — | 各队列 | — | logit（非概率） | pipeline.py:1228（example/history placeholder） |
+| q（水肿负荷） | 三个水肿概念 logit 的未加权均值 | — | 各队列 | — | logit（非概率） | pipeline.py:1228（历史占位示例） |
 
-表中的 `pipeline.py` 引用是 example/history placeholder，仅用于说明历史出处，不是可运行脚本路径。
 
 ## 3. 关键计数
 | 对象 | 数值 | 出处 | 规范写法 |
@@ -85,7 +84,7 @@
 ```markdown
 | ID | 日期 | 发现于 | 类型 | 内容 | 双方原文与出处 | 应改的上游文件 | 处理 | 状态 |
 |---|---|---|---|---|---|---|---|---|
-| C012 | 2026-10-14 | Results | 事实 | 弃权分组：设备 vs 病种 | captions/s06_s07.md "未见设备" ↔ pipeline.py H4 "unseen-disease"（example/history placeholder） | captions、Results | 已按代码改上游 | 已修复 |
+| C012 | 2026-10-14 | Results | 事实 | 弃权分组：设备 vs 病种 | captions/s06_s07.md "未见设备" ↔ pipeline.py H4 "unseen-disease"（历史占位示例） | captions、Results | 已按代码改上游 | 已修复 |
 ```
 
 - **类型**：

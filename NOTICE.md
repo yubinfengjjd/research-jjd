@@ -23,8 +23,8 @@ v2.1.0（commit `43098dd`，MIT，© 2026 Haojae），原许可证见 `scipilot-
 
 ## 医学写作技能（medical-sci-* / medpaper-pipeline）
 
-`anti-defensive-writing/` 独立包含 [Adkid-Zephyr/anti-defensive-writing-Skill](https://github.com/Adkid-Zephyr/anti-defensive-writing-Skill)
-提交 `82d31402caa0db1790026824399044538483171b` 中的 `skills/anti-defensive-writing/SKILL.md`，原文未修改。
+`anti-defensive-writing/` 根据 [Adkid-Zephyr/anti-defensive-writing-Skill](https://github.com/Adkid-Zephyr/anti-defensive-writing-Skill)
+提交 `82d31402caa0db1790026824399044538483171b` 中的 `skills/anti-defensive-writing/SKILL.md` 改编，补充医学稿件的证据保留要求。
 MIT 许可保留在 `anti-defensive-writing/LICENSE`，来源与原文 SHA256 见 `anti-defensive-writing/.source.json`。
 它是 `medical-sci-finalize` 须实际读取的本地依赖；下表中的医学适配继续作为证据保留边界。
 

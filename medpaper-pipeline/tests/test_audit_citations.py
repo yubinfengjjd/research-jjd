@@ -86,6 +86,112 @@ class CitationAuditTests(unittest.TestCase):
             identifiers,
         )
 
+    def test_fullwidth_parentheses_and_adjacent_labels(self):
+        text = '（PMID: 12345678）；PMID:11111111;PMID:22222222；DOI:10.5555/a;b(1)'
+        self.assertEqual(['PMID:12345678', 'PMID:11111111', 'PMID:22222222', 'DOI:10.5555/a;b(1)'],
+                         audit.extract_identifiers(text))
+
+    def test_relationships_do_not_change_publication_type(self):
+        for publication, relation, expected in [
+            ('Journal Article', 'Preprint in', []),
+            ('Retraction of Publication', 'Retraction of', []),
+            ('Journal Article', 'Retraction in', ['RETRACTION']),
+        ]:
+            with self.subTest(publication=publication, relation=relation):
+                record = {'source': 'MED', 'pubType': publication, 'commentCorrectionList': {
+                    'commentCorrection': [{'type': 'Preprint in'}, {'type': relation}]}}
+                self.assertEqual(expected, [r['code'] for r in audit._europe_risks(record)])
+
+    def test_preprint_signals_independently(self):
+        for record in [{'source': 'PPR'}, {'source': 'SRC:PPR'}, {'pubType': 'Preprint'},
+                       {'pubTypeList': {'pubType': ['preprint-removal']}}]:
+            with self.subTest(record=record):
+                self.assertEqual(['PREPRINT_UNREVIEWED'], [r['code'] for r in audit._europe_risks(record)])
+
+    def test_empty_or_unavailable_input_is_unverified(self):
+        self.router = lambda request: FakeResponse(status=503)
+        for ids in [[], ['PMID:1'], ['PMID:1', 'DOI:10.5555/a', 'arXiv:2401.01234']]:
+            with self.subTest(ids=ids):
+                report = self._run(ids, 'MANUAL_REVIEW')
+                self.assertEqual(1, report['exit_code'])
+                self.assertEqual(1, report['summary']['exit_code'])
+                self.assertEqual(len(ids), report['counts'].get('FETCH_ERROR', 0))
+
+    def test_incomplete_europe_result_shapes_are_fetch_errors(self):
+        cases = [
+            ('resultList missing', b'{}'),
+            ('result missing', b'{"hitCount":0,"resultList":{}}'),
+            ('resultList and hitCount missing', b'{"resultList":{}}'),
+            ('hitCount missing with empty result', b'{"resultList":{"result":[]}}'),
+            ('positive hitCount with empty result', b'{"hitCount":1,"resultList":{"result":[]}}'),
+        ]
+        for identifier in ('PMID:1', 'DOI:10.5555/a'):
+            for label, body in cases:
+                with self.subTest(identifier=identifier, label=label):
+                    if identifier.startswith('DOI:'):
+                        self.router = lambda request: (FakeResponse(body) if 'europepmc' in request.full_url
+                                                       else FakeResponse(status=404))
+                    else:
+                        self.router = lambda request: FakeResponse(body)
+                    report = self._run([identifier], 'MANUAL_REVIEW')
+                    self.assertEqual('FETCH_ERROR', report['citations'][0]['status'])
+
+    def test_bad_response_bodies_are_not_negative_search_results(self):
+        for identifier, body in [('PMID:1', b'{'), ('PMID:1', b'\xff'),
+                                 ('PMID:1', b'{"resultList":{"result":[null]}}'),
+                                 ('DOI:10.5555/a', b'{'), ('arXiv:2401.01234', b'<feed'),
+                                 ('arXiv:2401.01234', b'<html/>')]:
+            with self.subTest(identifier=identifier, body=body):
+                self.router = lambda request: FakeResponse(body)
+                report = self._run([identifier], 'MANUAL_REVIEW')
+                self.assertEqual('FETCH_ERROR', report['citations'][0]['status'])
+
+    def test_only_complete_hitcount_zero_empty_result_is_not_found(self):
+        self.router = lambda request: FakeResponse(b'{"hitCount":0,"resultList":{"result":[]}}')
+        self.assertEqual('NOT_FOUND', self._run(['PMID:1'])['citations'][0]['status'])
+
+    def test_cli_reports_partial_failure_and_counts_risks(self):
+        def route(request):
+            if 'EXT_ID:1%' in request.full_url:
+                return FakeResponse(europe_result())
+            return FakeResponse(status=503)
+
+        self.router = route
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'source.md'
+            path.write_text('PMID:1;PMID:2', encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                code = audit.main(['--input', str(path), '--output-dir', temp])
+            self.assertEqual(1, code)
+            self.assertIn('risk_count: 1', stdout.getvalue())
+            report = json.loads((Path(temp) / 'citation_audit_report.json').read_text(encoding='utf-8'))
+            self.assertEqual({'VERIFIED': 1, 'FETCH_ERROR': 1}, report['counts'])
+
+    def test_doi_requires_conclusive_absence_from_both_sources(self):
+        empty = '{"hitCount":0,"resultList":{"result":[]}}'
+        for europe, crossref, expected in [(empty, 404, 'NOT_FOUND'), ('{', 404, 'FETCH_ERROR'),
+                                            (empty, 503, 'FETCH_ERROR'), (empty, 200, 'FETCH_ERROR')]:
+            with self.subTest(europe=europe, crossref=crossref):
+                self.router = lambda request: (FakeResponse(europe) if 'europepmc' in request.full_url
+                                               else FakeResponse(b'{', status=crossref))
+                report = self._run(['DOI:10.5555/a'])
+                self.assertEqual(expected, report['citations'][0]['status'])
+                self.assertNotEqual(0, report['exit_code'])
+
+    def test_doi_crossref_malformed_shapes_are_fetch_errors(self):
+        europe_empty = '{"hitCount":0,"resultList":{"result":[]}}'
+        cases = [
+            ('message missing', b'{}'),
+            ('Europe-style hitCount shape', b'{"hitCount":0,"resultList":{"result":[]}}'),
+            ('empty message object', b'{"message":{}}'),
+        ]
+        for label, crossref_body in cases:
+            with self.subTest(label=label):
+                self.router = lambda request: (FakeResponse(europe_empty) if 'europepmc' in request.full_url
+                                               else FakeResponse(crossref_body, status=200))
+                report = self._run(['DOI:10.5555/a'], 'MANUAL_REVIEW')
+                self.assertEqual('FETCH_ERROR', report['citations'][0]['status'])
+
     def test_normal_pmid_uses_core_and_src_med(self):
         def route(request):
             self.assertIn("resultType=core", request.full_url)
@@ -116,6 +222,8 @@ class CitationAuditTests(unittest.TestCase):
         citation = report["citations"][0]
         self.assertEqual("MAJOR_RISK", citation["status"])
         self.assertEqual("ERRATUM", citation["risks"][0]["code"])
+        self.assertEqual(1, report['summary']['risk_count'])
+        self.assertIn('risk_count: 1', audit.format_markdown(report))
         self.assertEqual(0, report["exit_code"])
 
     def test_missing_abstract_falls_back_to_ncbi(self):
@@ -227,6 +335,7 @@ class CitationAuditTests(unittest.TestCase):
         citation = report["citations"][0]
         self.assertEqual("PREPRINT_UNREVIEWED", citation["status"])
         self.assertEqual("An arXiv result", citation["metadata"]["title"])
+        self.assertEqual(1, report['summary']['risk_count'])
 
     def test_timeout_retries_exponentially_then_404_is_not_found(self):
         attempts = {"count": 0}

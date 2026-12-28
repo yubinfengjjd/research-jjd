@@ -337,7 +337,7 @@ research-jjd/
 ├── medfig-{suite,plan,render,...}/  # 期刊图表与大纲套件（9 个技能）
 ├── medpaper-pipeline/               # 论文编写编排与只读文风诊断
 ├── medical-sci-{methods,...,submission}/ # 分章节写作、润色、Zotero 引文与投稿（9 个技能）
-└── anti-defensive-writing/          # 保留上游 MIT 原文与固定出处
+└── anti-defensive-writing/          # 医学写作改编版，保留上游 MIT 许可与出处
 ```
 
 `install.py` 安装至 `~/.claude/skills` 与 `~/.codex/skills` 时，自动排除 `__pycache__`、技能根 `tests/`、`evals/`、`validation/`、`scripts/test_*.py` 以及 `examples/**/out`、`examples/**/data` 等开发态产物；`evaluate_test.py` 等运行所需资产保持保留。

@@ -27,9 +27,9 @@ NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 CROSSREF_WORKS = "https://api.crossref.org/works"
 ARXIV_QUERY = "https://export.arxiv.org/api/query"
 
-IDENTIFIER_PATTERN = re.compile(
-    r"(?i)\b(PMID|DOI|arXiv)\s*[:：]\s*([^\s<>\]\[{}\"']+)"
-)
+LABEL = r"(PMID|DOI|arXiv)\s*[:：]"
+IDENTIFIER_PATTERN = re.compile(r"\b" + LABEL + r"\s*([^\s<>\]\[{}\"']+)", re.I)
+LABEL_SEPARATOR = re.compile(r"[;；](?=" + LABEL + r")", re.I)
 PMID_PATTERN = re.compile(r"\d+")
 DOI_PATTERN = re.compile(r"10\.\d{4,9}/\S+", re.I)
 ARXIV_PATTERN = re.compile(
@@ -44,7 +44,7 @@ def _local_name(tag):
 
 def _strip_identifier_punctuation(value):
     value = str(value).strip()
-    value = value.rstrip(".,;:!?。；，、")
+    value = value.rstrip(".,;:!?。；，、）")
     while value.endswith(")") and value.count(")") > value.count("("):
         value = value[:-1]
     while value.endswith("]") and value.count("]") > value.count("["):
@@ -81,7 +81,8 @@ def extract_identifiers(text):
     """Extract deduplicated PMID, DOI, and arXiv labels in source order."""
     found = []
     seen = set()
-    for match in IDENTIFIER_PATTERN.finditer(str(text)):
+    # A semicolon inside a DOI is legal. Split only before another label.
+    for match in IDENTIFIER_PATTERN.finditer(LABEL_SEPARATOR.sub(" ", str(text))):
         identifier = _canonical_identifier(match.group(1), match.group(2))
         if identifier and identifier.casefold() not in seen:
             seen.add(identifier.casefold())
@@ -271,16 +272,27 @@ def _list_values(value, key=None):
     return result
 
 
-def _europe_records(payload):
+def _europe_records(response):
+    """Return [] for a confirmed miss, None for an inconclusive response."""
+    if response["status_code"] == 404:
+        return []
+    try:
+        payload = _decode_json(response["body"])
+    except ValueError:
+        return None
     if not isinstance(payload, dict):
-        return []
-    result_list = payload.get("resultList", {})
+        return None
+    result_list = payload.get("resultList")
     if not isinstance(result_list, dict):
-        return []
-    records = result_list.get("result", [])
+        return None
+    if "result" not in result_list:
+        return None
+    records = result_list["result"]
     if isinstance(records, dict):
-        return [records]
-    return records if isinstance(records, list) else []
+        records = [records]
+    if not isinstance(records, list) or (not records and payload.get("hitCount") not in (0, "0")):
+        return None
+    return records if all(isinstance(r, dict) and r for r in records) else None
 
 
 def _record_metadata(record, identifier):
@@ -321,38 +333,19 @@ def _risk(code, severity, message, source=None):
 
 def _europe_risks(record):
     risks = []
-    seen = set()
-    values = _pub_types(record) + _comment_types(record)
-    source_values = [record.get("source"), record.get("sourceId"), record.get("src")]
-    values.extend(value for value in source_values if value is not None)
-    for value in values:
-        normalized = str(value).casefold()
-        risk = None
-        if "retract" in normalized:
-            risk = _risk("RETRACTION", "BLOCKER", "The source identifies this work as retracted", "Europe PMC")
-        elif "expression of concern" in normalized:
-            risk = _risk(
-                "EXPRESSION_OF_CONCERN",
-                "BLOCKER",
-                "The source records an expression of concern",
-                "Europe PMC",
-            )
-        elif (
-            "preprint" in normalized
-            or normalized.strip() in ("ppr", "src:ppr")
-            or "src:ppr" in normalized
-        ):
-            risk = _risk(
-                "PREPRINT_UNREVIEWED",
-                "MAJOR_RISK",
-                "Europe PMC identifies this work as an unreviewed preprint",
-                "Europe PMC",
-            )
-        elif "erratum" in normalized or "correction" in normalized:
-            risk = _risk("ERRATUM", "MAJOR_RISK", "The source records an erratum or correction", "Europe PMC")
-        if risk and risk["code"] not in seen:
-            seen.add(risk["code"])
-            risks.append(risk)
+    publication = {value.strip().casefold() for value in _pub_types(record)}
+    sources = {_text(record.get(key)).casefold() for key in ("source", "sourceId", "src")}
+    relations = {value.strip().casefold() for value in _comment_types(record)}
+    # A notice links out (Retraction of). Only the target has a Retraction in link.
+    if publication & {"retracted publication", "retracted"} or relations & {"retraction in", "retractionin"}:
+        risks.append(_risk("RETRACTION", "BLOCKER", "The source identifies this work as retracted", "Europe PMC"))
+    if any("expression of concern" in value for value in publication | relations):
+        risks.append(_risk("EXPRESSION_OF_CONCERN", "BLOCKER", "The source records an expression of concern", "Europe PMC"))
+    if (publication | sources) & {"preprint", "preprint-removal", "ppr", "src:ppr"}:
+        risks.append(_risk("PREPRINT_UNREVIEWED", "MAJOR_RISK",
+                           "Europe PMC identifies this work as an unreviewed preprint", "Europe PMC"))
+    if any("erratum" in value or "correction" in value for value in publication | relations):
+        risks.append(_risk("ERRATUM", "MAJOR_RISK", "The source records an erratum or correction", "Europe PMC"))
     return risks
 
 
@@ -396,14 +389,9 @@ def _pmid_audit(identifier, timeout, retries):
     query = urllib.parse.quote("EXT_ID:" + pmid + " AND SRC:MED", safe=":")
     url = EUROPE_PMC_SEARCH + "?query=" + query + "&resultType=core&format=json"
     response = _fetch(url, timeout, retries)
-    if response["body"] is None:
-        if response["status_code"] == 404:
-            return _empty_record(identifier, "NOT_FOUND", "PMID was not found by Europe PMC", "Europe PMC")
-        return _empty_record(identifier, "FETCH_ERROR", response["error"] or "Europe PMC request failed", "Europe PMC")
-    try:
-        records = _europe_records(_decode_json(response["body"]))
-    except (ValueError, UnicodeError):
-        records = []
+    records = _europe_records(response)
+    if records is None:
+        return _empty_record(identifier, "FETCH_ERROR", response["error"] or "Invalid Europe PMC response", "Europe PMC")
     if not records:
         return _empty_record(identifier, "NOT_FOUND", "PMID was not found by Europe PMC", "Europe PMC")
 
@@ -511,14 +499,7 @@ def _doi_europe_audit(identifier, timeout, retries):
     encoded_doi = urllib.parse.quote(doi, safe="")
     url = EUROPE_PMC_SEARCH + "?query=DOI:%22" + encoded_doi + "%22&resultType=core&format=json"
     response = _fetch(url, timeout, retries)
-    if response["body"] is None:
-        europe_payload = None
-    else:
-        try:
-            europe_payload = _decode_json(response["body"])
-        except (ValueError, UnicodeError):
-            europe_payload = None
-    records = _europe_records(europe_payload)
+    records = _europe_records(response)
 
     metadata = {"identifier": identifier, "doi": doi}
     abstract = ""
@@ -540,7 +521,7 @@ def _doi_europe_audit(identifier, timeout, retries):
     if crossref["body"] is not None:
         try:
             payload = _decode_json(crossref["body"])
-            if isinstance(payload, dict):
+            if isinstance(payload, dict) and payload.get("message"):
                 crossref_message = payload.get("message")
         except (ValueError, UnicodeError):
             crossref_message = None
@@ -571,11 +552,9 @@ def _doi_europe_audit(identifier, timeout, retries):
     # Europe PMC and Crossref can both legitimately omit a DOI record.  A
     # successful source with a posted-content relation remains auditable.
     if not records and not isinstance(crossref_message, dict):
-        if response["status_code"] == 404 and crossref["status_code"] == 404:
+        if records == [] and crossref["status_code"] == 404:
             return _empty_record(identifier, "NOT_FOUND", "DOI was not found by Europe PMC or Crossref", "Crossref")
-        if crossref["body"] is None and response["body"] is None:
-            return _empty_record(identifier, "FETCH_ERROR", "DOI could not be fetched from Europe PMC or Crossref", "Crossref")
-        return _empty_record(identifier, "NOT_FOUND", "DOI was not found by Europe PMC or Crossref", "Crossref")
+        return _empty_record(identifier, "FETCH_ERROR", "DOI lookup was inconclusive", "Europe PMC / Crossref")
 
     abstract, truncated = _truncate_abstract(abstract)
     status = _status_from_risks(risks, "VERIFIED")
@@ -612,8 +591,10 @@ def _arxiv_audit(identifier, timeout, retries):
         return _empty_record(identifier, "FETCH_ERROR", response["error"] or "arXiv request failed", "arXiv")
     try:
         root = ElementTree.fromstring(response["body"])
-    except (ElementTree.ParseError, ValueError):
-        return _empty_record(identifier, "NOT_FOUND", "arXiv returned no parseable entry", "arXiv")
+    except (ElementTree.ParseError, ValueError, LookupError):
+        return _empty_record(identifier, "FETCH_ERROR", "Invalid arXiv XML", "arXiv")
+    if _local_name(root.tag) != "feed":
+        return _empty_record(identifier, "FETCH_ERROR", "Expected an arXiv feed", "arXiv")
     entry = next((child for child in root if _local_name(child.tag) == "entry"), None)
     if entry is None:
         return _empty_record(identifier, "NOT_FOUND", "arXiv identifier was not found", "arXiv")
@@ -662,31 +643,32 @@ def audit_citations(identifiers, pending_claims=None, output_dir=".", timeout=DE
 
     blocker_count = sum(1 for record in records if record["status"] == "BLOCKER")
     not_found_count = sum(1 for record in records if record["status"] == "NOT_FOUND")
-    manual_review_count = sum(
-        1 for record in records if record["status"] in ("ABSTRACT_UNAVAILABLE", "MANUAL_REVIEW", "NEEDS_REVIEW")
-    )
+    risk_count = sum(len(record["risks"]) for record in records)
     if blocker_count:
         overall_status = "BLOCKER"
     elif not_found_count:
         overall_status = "NOT_FOUND"
-    elif manual_review_count:
+    elif not records or any(record["status"] not in ("VERIFIED", "MAJOR_RISK", "PREPRINT_UNREVIEWED")
+                            for record in records):
         overall_status = "MANUAL_REVIEW"
     else:
         overall_status = "PASS"
+    exit_code = {"PASS": 0, "MANUAL_REVIEW": 1, "BLOCKER": 2, "NOT_FOUND": 2}[overall_status]
     counts = {}
     for record in records:
         counts[record["status"]] = counts.get(record["status"], 0) + 1
     report = {
         "status": overall_status,
         "overall_status": overall_status,
-        "exit_code": 2 if overall_status in ("BLOCKER", "NOT_FOUND") else (1 if overall_status == "MANUAL_REVIEW" else 0),
+        "exit_code": exit_code,
         "source_mode": source_mode,
         "citations": records,
         "pending_claims": pending_claims,
         "counts": counts,
         "summary": {
             "status": overall_status,
-            "exit_code": 2 if overall_status in ("BLOCKER", "NOT_FOUND") else (1 if overall_status == "MANUAL_REVIEW" else 0),
+            "exit_code": exit_code,
+            "risk_count": risk_count,
             "total": len(records),
             "blockers": blocker_count,
             "not_found": not_found_count,
@@ -712,6 +694,7 @@ def format_markdown(report):
         "- Status: " + report["status"],
         "- Exit code: " + str(report["exit_code"]),
         "- Citations: " + str(len(report["citations"])),
+        "- risk_count: " + str(report["summary"]["risk_count"]),
         "- Pending claims: " + str(len(report["pending_claims"])),
         "",
         "| Citation | Status | Risks | Title |",
@@ -771,6 +754,7 @@ def main(argv=None):
     else:
         print("Citation audit status: " + report["status"])
         print("Citations: " + str(len(report["citations"])))
+        print("risk_count: " + str(report["summary"]["risk_count"]))
         print("Reports: " + str(pathlib.Path(args.output_dir).resolve()))
     return report["exit_code"]
 

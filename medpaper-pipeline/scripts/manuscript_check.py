@@ -20,6 +20,7 @@ from style_check import analyze_style
 
 E, W, I = "ERROR", "WARN", "INFO"
 JOURNAL_LOCALES = {"US", "UK"}
+ALLOWLIST_LEXICAL_RULES = {"british-spelling", "engineering-term", "meta-jargon", "hype"}
 
 # (level, rule id, regex, reporting threshold, message); 0 reports any match.
 # WARN thresholds locate passages for contextual review; they are not word budgets.
@@ -259,8 +260,8 @@ def check(section, en_path, zh_path=None, results_path=None, abstract_limit=250,
                 ctx = "; ".join(claims[max(0, h.start() - 30):h.end() + 30].replace("\n", " ") for h in hits[:3])
                 add(I, "journal-locale", f"期刊语言配置为 UK，保留英式拼写（{len(hits)} 处）；请人工复核医学语境与期刊规范", ctx)
             continue
-        if medical_allowlist and hits:
-            allowed, remaining = [h for h in hits if _allowlisted_match(h, medical_allowlist)], []
+        if level == W and rule in ALLOWLIST_LEXICAL_RULES and medical_allowlist and hits:
+            allowed = [h for h in hits if _allowlisted_match(h, medical_allowlist)]
             remaining = [h for h in hits if h not in allowed]
             if allowed:
                 terms = ", ".join(sorted({h.group(0) for h in allowed}, key=str.casefold))

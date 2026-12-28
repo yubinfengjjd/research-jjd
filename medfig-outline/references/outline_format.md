@@ -89,7 +89,7 @@ numbers:                                         # Results 里每个数的出处
 - 正文字号 10.5 pt，中文宋体 / 英文 Times New Roman；A4，页边距 2.54 cm。
 - 文件不带宏、不嵌图（图在分节文件夹里）。
 - 段落行：`第一段：` 加粗 + 本段结论 + 括注出处（`（Fig 4a、Table 2）`），要点直接列在下面；不另起"引用："行。
-- Methods 关联代码按 计算 / 图内计算 / 配置 / 回执 排；写了 `symbols` / `note` 的条目单独一行（`计算：decision.py · DecisionLayer.forward —— 线性决策头`），其余同角色的并成一行。只归档点名文件，不扫描 import、不列自动依赖。相同来源的多条摘录合并全部点名键。`decision.py` 此处是 example/history placeholder，不是可运行脚本路径。
+- Methods 关联代码按 计算 / 图内计算 / 配置 / 回执 排；写了 `symbols` / `note` 的条目单独一行（`计算：decision.py · DecisionLayer.forward —— 线性决策头`；`decision.py` 为历史占位示例），其余同角色的并成一行。只归档点名文件，不扫描 import、不列自动依赖。相同来源的多条摘录合并全部点名键。
 - Results 写“方法：见 2.x、2.x.x”，不列关联代码。每个有段落或图表说明的 Results 节（含自带段落的上级节）必须写 `methods`；ID 一律加引号（`'2.10'`，不加引号会被读成 2.1），且须存在于 Methods。`copy` 只用于 配置 / 回执，分析代码一律整份拷贝。
 
 ## 5. 写法：提示作者写什么，而不是替作者写

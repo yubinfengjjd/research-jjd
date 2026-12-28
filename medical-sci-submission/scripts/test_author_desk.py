@@ -1,6 +1,8 @@
 """Anonymous fixtures only. No discovery against the real project tree."""
+import copy
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -789,3 +791,52 @@ class Desk(unittest.TestCase):
                 resolve(self.registry, dict(self.paper, authors=[{**seat, **extra}]))
         with self.assertRaises(ValueError):
             resolve(self.registry, dict(self.paper, authors=[seat, seat]))
+
+
+class SubmissionExamples(unittest.TestCase):
+    FIELDS = ("journal_requirement_source", "actual_use_confirmed", "declaration_location")
+
+    def examples(self):
+        root = Path(__file__).resolve().parents[1]
+        docs = (root / "references/helpers.md").read_text(encoding="utf-8")
+        self.assertNotIn("`check`", docs.split("输出 UTF-8", 1)[0])
+        self.assertIn("editorial-qa-protocol", docs)
+        self.assertIn("E3", docs)
+        blocks = re.findall(r"```json\n(.*?)\n```", docs, re.S)
+        examples = [json.loads(block) for block in blocks if '"generative_ai"' in block]
+        self.assertEqual(2, len(examples))
+        return examples
+
+    def test_examples_parse_true_and_false_ai_use(self):
+        record, no_use = self.examples()
+        self.assertIs(record["generative_ai"]["actual_use_confirmed"], True)
+        self.assertIs(no_use["generative_ai"]["actual_use_confirmed"], False)
+        self.assertTrue(record["generative_ai"]["journal_requirement_source"].strip())
+        self.assertTrue(no_use["generative_ai"]["journal_requirement_source"].strip())
+
+    def test_complete_false_no_use_example_passes_three_ai_fields(self):
+        import submission_guard
+        _, no_use = self.examples()
+        gaps = submission_guard.assess(no_use)["gaps"]
+        for field in self.FIELDS:
+            self.assertNotIn("generative_ai_unresolved:" + field, gaps)
+
+    def test_missing_ai_fields_are_gaps_for_true_and_false_examples(self):
+        import submission_guard
+        for label, example in zip(("true", "false"), self.examples()):
+            for field in self.FIELDS:
+                with self.subTest(label=label, field=field):
+                    incomplete = copy.deepcopy(example)
+                    incomplete["generative_ai"].pop(field, None)
+                    self.assertIn("generative_ai_unresolved:" + field,
+                                  submission_guard.assess(incomplete)["gaps"])
+
+    def test_true_example_with_source_but_no_declaration_is_gap(self):
+        import submission_guard
+        record, _ = self.examples()
+        undeclared = copy.deepcopy(record)
+        undeclared["generative_ai"].pop("declaration_location", None)
+        gaps = submission_guard.assess(undeclared)["gaps"]
+        self.assertIn("generative_ai_unresolved:declaration_location", gaps)
+        self.assertNotIn("generative_ai_unresolved:journal_requirement_source", gaps)
+        self.assertNotIn("generative_ai_unresolved:actual_use_confirmed", gaps)
