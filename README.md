@@ -275,7 +275,7 @@ python -X utf8 medical-sci-references/scripts/render_zotero_fields.py check \
 # 4. 结构审查脚手架单元测试
 python -X utf8 -m unittest medical-sci-finalize/scripts/test_scaffold_structural_review.py
 
-# L0 ?????????????????????
+# Daily L0 fast regression (full suite remains the default)
 pytest -m "not slow"
 ```
 
