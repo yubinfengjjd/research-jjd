@@ -10,6 +10,8 @@ python scripts/submission_guard.py titles TITLE_CHECK.json DELIVERABLE_DIR ALLOW
 python scripts/submission_guard.py package DELIVERABLE_DIR ALLOWLIST.json NEW_PACKAGE.zip
 ```
 
+权限标注：`package` 仅限作者/SCI-Writer 作为主责执行。Editorial-QA 只调用 `check`、`compare`、`assess`、`titles`，不得调用 `package`。
+
 输出 UTF-8 JSON 到 stdout。snapshot 的 JSON 原样保存为 BASELINE；含原件 sha256、Word XML story 的有序引用（完整 citationItems、citationID）、bibliography JSON 与标准化缓存、原始 citation_displays。引用显示不参与身份比较，数字/作者年制均接受。段落/run 拆分和通常的引号/横线/空白变化不影响 bibliography 检查。本文缓存不验证科学正确性；字段模式不支持、JSON 损坏、简单/嵌套 Zotero 字段、字段结构不完整均报错。影响字段的修订祖先（删除/移出/插入/移入）也报错，覆盖 begin/separate/end、拆分指令和缓存，不依赖修订子树是否单独含有 ZOTERO 字样；不声称部分通过。compare 检查原件 hash 与字段语义，不能证明正文数值/版面保持。
 
 compare 通过退出 0、检测到破坏退出 1；assess 有缺口退出 1、pending_author 退出 0；解析/路径/不支持错误退出 2。package 创建新 ZIP 并输出文件清单；绝不覆盖已有 ZIP。所有检查都不读写 Zotero 库。

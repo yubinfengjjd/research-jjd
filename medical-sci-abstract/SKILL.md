@@ -17,6 +17,8 @@ description: "Use when drafting, revising or translating a medical SCI abstract 
 
 实质叙事问题须改文或给具体保留理由；英文重构后同步对应 ZH 和已有 EN_ZH，归档原件。未知局部范围保留并记录，继续独立编辑；作者动作按问题归组，核心矛盾阻断受影响交付。公开披露已承诺或结论相关的未完成分析，内部备用实验/审批/版本记录留在过程文件。结构记录与核验按 [结构审查契约](../medical-sci-finalize/references/structural-review.md)，脚本通过不证明科学等价。
 
+**医学硬证据句位（可核验）**：Abstract 的 Results/Conclusions 只能概括实际完成的多中心或外部队列验证、逐模块控制变量消融、校准或 DCA 临床净获益结果；未执行者必须写“未执行”，并将结论限定为本研究已完成的证据。
+
 ## 必读材料
 
 每次起草或修订都读取当前规则和语言规范；示例按需要查阅：

@@ -19,6 +19,7 @@ from pathlib import Path
 from style_check import analyze_style
 
 E, W, I = "ERROR", "WARN", "INFO"
+JOURNAL_LOCALES = {"US", "UK"}
 
 # (level, rule id, regex, reporting threshold, message); 0 reports any match.
 # WARN thresholds locate passages for contextual review; they are not word budgets.
@@ -100,6 +101,45 @@ NUM = re.compile(r"(?<![A-Za-z0-9_.])[−-]?\d+(?:,\d{3})*(?:\.\d+)?%?")
 PANEL = re.compile(r"\b(?:Fig\.|Figure|Supplementary Fig\.)\s*S?\d+([A-Ha-h])\b")
 
 
+def _load_medical_allowlist(value):
+    """Return normalized terms from a sequence, mapping, or small offline file."""
+    if value is None:
+        return set()
+    if isinstance(value, (str, Path)):
+        path = Path(value)
+        if isinstance(value, str) and not path.exists() and not any(sep in value for sep in ("/", "\\")):
+            return {re.sub(r"\s+", " ", value.strip().casefold())} if value.strip() else set()
+        raw = path.read_text(encoding="utf-8-sig")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = [line.split("#", 1)[0].strip() for line in raw.splitlines()]
+        value = parsed
+    if isinstance(value, dict):
+        value = value.get("terms", value.get("medical_terms", []))
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        raise ValueError("medical allowlist must be a path, mapping, or sequence of terms")
+    terms = set()
+    for term in value:
+        if isinstance(term, Path):
+            terms.update(_load_medical_allowlist(term))
+            continue
+        normalized = re.sub(r"\s+", " ", str(term).strip().casefold())
+        if normalized:
+            terms.add(normalized)
+    return terms
+
+
+def _allowlisted_match(match, allowlist):
+    phrase = re.sub(r"\s+", " ", match.group(0).strip().casefold())
+    return phrase in allowlist or any(
+        phrase.startswith(term + " ") or phrase.endswith(" " + term)
+        for term in allowlist if " " in term
+    )
+
+
 def strip_md(text):
     """Body text only: drop headings, emphasis markers and table lines."""
     lines = [l for l in text.replace("\r\n", "\n").split("\n") if not l.lstrip().startswith(("#", "|"))]
@@ -140,12 +180,23 @@ def abstract_body(text):
 
 
 def check(section, en_path, zh_path=None, results_path=None, abstract_limit=250, allow_abstract_references=False,
-          limits_json=None):
+          limits_json=None, journal_locale="US", medical_allowlist=None):
+    if isinstance(journal_locale, dict):
+        journal_locale = journal_locale.get("spelling", journal_locale.get("locale", "US"))
+    journal_locale = str(journal_locale or "US").upper()
+    if journal_locale not in JOURNAL_LOCALES:
+        raise ValueError(f"journal_locale must be one of {sorted(JOURNAL_LOCALES)}")
     prof = PROFILES[section]
     raw = Path(en_path).read_text(encoding="utf-8-sig")
     body = strip_md(abstract_body(raw) if section == "abstract" else raw)
     claims = strip_md(raw) if section == "abstract" else body
     out = []
+    try:
+        medical_allowlist = _load_medical_allowlist(medical_allowlist)
+    except (OSError, ValueError, TypeError) as exc:
+        add_error = {"level": E, "rule": "medical-allowlist", "msg": str(exc), "context": ""}
+        out.append(add_error)
+        medical_allowlist = set()
 
     def add(level, rule, msg, ctx=""):
         out.append({"level": level, "rule": rule, "msg": msg, "context": ctx[:160]})
@@ -203,6 +254,19 @@ def check(section, en_path, zh_path=None, results_path=None, abstract_limit=250,
         if section == "abstract" and rule == "abstract-reference" and allow_abstract_references:
             continue
         hits = [m for m in re.finditer(pat, claims, re.I if rule not in ("sentence-opener", "we-found-opener") else 0)]
+        if rule == "british-spelling" and journal_locale == "UK":
+            if hits:
+                ctx = "; ".join(claims[max(0, h.start() - 30):h.end() + 30].replace("\n", " ") for h in hits[:3])
+                add(I, "journal-locale", f"期刊语言配置为 UK，保留英式拼写（{len(hits)} 处）；请人工复核医学语境与期刊规范", ctx)
+            continue
+        if medical_allowlist and hits:
+            allowed, remaining = [h for h in hits if _allowlisted_match(h, medical_allowlist)], []
+            remaining = [h for h in hits if h not in allowed]
+            if allowed:
+                terms = ", ".join(sorted({h.group(0) for h in allowed}, key=str.casefold))
+                ctx = "; ".join(claims[max(0, h.start() - 30):h.end() + 30].replace("\n", " ") for h in allowed[:3])
+                add(I, "medical-context-allowlist", f"医学语境 allowlist 命中 {terms}（{len(allowed)} 处）；请人工复核该词在本句中的医学含义", ctx)
+            hits = remaining
         if len(hits) > mx:
             ctx = "; ".join(claims[max(0, h.start() - 30):h.end() + 30].replace("\n", " ") for h in hits[:3])
             add(level, rule, f"{msg}（{len(hits)} 处）", ctx)
@@ -368,10 +432,20 @@ def main():
     ap.add_argument("--max-words", type=int, default=250, help="Abstract body word limit (default 250)")
     ap.add_argument("--allow-abstract-references", action="store_true", help="Only when author/journal explicitly requires abstract references")
     ap.add_argument("--limits-json", type=Path, help="Explicit section min/max word limits; otherwise discover writing-limits.json beside PROJECT.md")
+    ap.add_argument("--journal-locale", "--locale", choices=sorted(JOURNAL_LOCALES), type=str.upper, default="US",
+                    help="Journal spelling convention, US by default; UK keeps British spelling with human review")
+    ap.add_argument("--medical-allowlist", "--allowlist", type=Path,
+                    help="Offline JSON/list or one-term-per-line medical-context allowlist")
+    ap.add_argument("--allow-medical-term", action="append", default=[],
+                    help="Additional medical-context term to review without lexical warning; repeatable")
     a = ap.parse_args()
     if a.max_words < 1:
         ap.error("--max-words must be positive")
-    res = check(a.section, a.en, a.zh, a.results, a.max_words, a.allow_abstract_references, a.limits_json)
+    allowlist = list(a.allow_medical_term)
+    if a.medical_allowlist:
+        allowlist.append(a.medical_allowlist)
+    res = check(a.section, a.en, a.zh, a.results, a.max_words, a.allow_abstract_references,
+                a.limits_json, a.journal_locale, allowlist)
     if a.json:
         print(json.dumps(res, ensure_ascii=False, indent=1))
     else:

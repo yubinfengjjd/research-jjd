@@ -15,6 +15,8 @@ import zipfile
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 AI_REVIEW = ("Check target journal requirements for generative AI disclosure and confirm actual use "
              "of AI tools with the authors. Include only if required or requested and author-confirmed.")
+AI_DECLARATION_REVIEW = ("Complete generative_ai fields journal_requirement_source, actual_use_confirmed, "
+                         "and declaration_location, then have the author confirm the declaration wording and location.")
 KINDS = {"manuscript", "title_page", "statements", "cover_letter", "checklist",
          "figure", "attachment", "changes", "requirements", "pending"}
 EXTENSIONS = {".docx", ".pdf", ".md", ".txt", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".eps", ".svg", ".xlsx"}
@@ -206,13 +208,37 @@ def assess(record):
                 or rule.get("verification") not in {"current", "supplied_official"}
                 or rule.get("resolved") is not True):
             gaps.append("requirement_unresolved:" + str(rule.get("name", "unnamed")))
+    # Keep legacy records readable while making the generative-AI declaration
+    # explicit. Missing fields are reportable gaps and intentionally retain the
+    # draft status. A false confirmation is valid and means the author
+    # confirmed that no generative-AI use occurred.
+    ai = record.get("generative_ai")
+    if not isinstance(ai, dict):
+        ai = record.get("generative_ai_declaration")
+    if not isinstance(ai, dict):
+        ai = {key: record.get(key) for key in (
+            "journal_requirement_source", "actual_use_confirmed", "declaration_location")
+            if key in record}
+    ai_missing = False
+    if not _nonblank(ai.get("journal_requirement_source")):
+        gaps.append("generative_ai_unresolved:journal_requirement_source")
+        ai_missing = True
+    if type(ai.get("actual_use_confirmed")) is not bool:
+        gaps.append("generative_ai_unresolved:actual_use_confirmed")
+        ai_missing = True
+    if not _nonblank(ai.get("declaration_location")):
+        gaps.append("generative_ai_unresolved:declaration_location")
+        ai_missing = True
     gaps.extend("conflict:" + str(c) for c in record.get("conflicts", []))
     checks = record.get("checks", {})
     for key in ("preservation", "visual", "word_refresh"):
         allowed = {"pass", "not_applicable"} if key == "word_refresh" else {"pass"}
         if checks.get(key) not in allowed:
             gaps.append("acceptance_missing:" + key)
-    return {"status": "draft" if gaps else "pending_author", "gaps": gaps, "todo": [AI_REVIEW],
+    todo = [AI_REVIEW]
+    if ai_missing:
+        todo.append(AI_DECLARATION_REVIEW)
+    return {"status": "draft" if gaps else "pending_author", "gaps": gaps, "todo": todo,
             "scope": "record completeness only; facts, source authority and human approval are not authenticated"}
 
 
