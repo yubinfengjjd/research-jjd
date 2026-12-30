@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from medexp.common import GateError, require, safe_path
+from medexp.common import GateError, read_json, require, safe_path
 from medexp import study
 
 EXEC_ACTIONS = frozenset({'run', 'test', 'audit', 'pretest-check', 'freeze', 'finalize'})
@@ -87,6 +87,17 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument('--plan-file', default=None)
     p_rev.add_argument('--reusable-entries', default='')
     p_rev.add_argument('--invalidate-entries', default='')
+    p_rev.add_argument('--autopsy-file', default=None, help='Step 1.5 验证集基线失效解剖路径（零触碰测试集）')
+    p_rev.add_argument('--changes-json', default=None, help='JSON 文件：四元组改动绑定列表')
+    p_rev.add_argument('--change-item', default=None, help='单条改动项（配合 target-failure-mode/target-val-subgroup/innovation-axis）')
+    p_rev.add_argument('--target-failure-mode', default=None, help='针对的基线失效模式')
+    p_rev.add_argument('--target-val-subgroup', default=None, help='目标受益验证子集')
+    p_rev.add_argument('--innovation-axis', default=None, help='所属单一创新轴（problem/data/method/clinical_validation）')
+    p_rev.add_argument('--change-entry-id', default=None, help='可选：本条改动绑定的条目 id')
+    p_rev.add_argument('--require-autopsy', action='store_true',
+                       help='强制校验首轮基线已完成正式验证及 Step 1.5 纯验证集 val_error_autopsy.md（与 --require-revise-binding 独立正交）')
+    p_rev.add_argument('--require-revise-binding', action='store_true',
+                       help='强制校验路线修订四元组绑定（改动项→失效模式→目标验证子集→单一创新轴）')
     p_rev.add_argument('--no-project-sync', action='store_true')
 
     p_status = sub.add_parser('status', help='查看当前路线、预算余额、有效验证结果与测试状态')
@@ -122,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     p_frz.add_argument('--entries', default=None)
     p_frz.add_argument('--statement', default=None)
     p_frz.add_argument('--rebind-legacy', action='store_true')
+    p_frz.add_argument('--e15-message-id', default=None, help='可选：冻结前并行 Editorial-QA E1.5 预检消息 ID 留痕')
+    p_frz.add_argument('--e15-summary', default=None, help='可选：冻结前并行 Editorial-QA E1.5 预检结论摘要')
     p_frz.add_argument('--no-project-sync', action='store_true')
 
     p_test = sub.add_parser('test', help='对已冻结条目执行锁定测试集评估（仅报告，不回流选型）')
@@ -154,8 +167,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument('--note', default='显式同步课题状态至项目总索引')
     p_sync.add_argument('--mark-rework', action='store_true')
 
-    p_exp = sub.add_parser('export', help='导出 report.md 与 report.json')
+    p_exp = sub.add_parser('export', help='导出完整 report.md/report.json；传 --e15-brief 时仅隔离导出纯验证集 E1.5 简报')
     p_exp.add_argument('--root', required=True)
+    p_exp.add_argument('--e15-brief', default=None,
+                       help='独立隔离导出纯验证集 E1.5 预检简报 Markdown（须指定独立路径，禁止指向 <study>/report.md 或 report.json；不计算/不写入/不返回完整报告或测试集指标）')
 
     args = parser.parse_args(argv)
     try:
@@ -175,6 +190,28 @@ def main(argv: list[str] | None = None) -> int:
                 no_project_sync=bool(args.no_project_sync),
             )
         elif args.action == 'revise':
+            merged_bindings: list[dict] = []
+            if args.changes_json:
+                raw_cb = read_json(Path(args.changes_json))
+                require(isinstance(raw_cb, list), '--changes-json 必须包含对象数组')
+                merged_bindings.extend(raw_cb)
+            inline_fields = (
+                args.change_item,
+                args.target_failure_mode,
+                args.target_val_subgroup,
+                args.innovation_axis,
+                args.change_entry_id,
+            )
+            if any(v is not None for v in inline_fields):
+                item = {
+                    'change': args.change_item,
+                    'target_failure_mode': args.target_failure_mode,
+                    'target_val_subgroup': args.target_val_subgroup,
+                    'innovation_axis': args.innovation_axis,
+                }
+                if args.change_entry_id is not None:
+                    item['entry_id'] = args.change_entry_id
+                merged_bindings.append(item)
             res = study.revise_route(
                 root, args.summary,
                 entries_json=Path(args.entries_json) if args.entries_json else None,
@@ -183,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
                 plan_file=Path(args.plan_file) if args.plan_file else None,
                 reusable_entries=_csv_list(args.reusable_entries),
                 invalidate_entries=_csv_list(args.invalidate_entries),
+                autopsy_file=Path(args.autopsy_file) if args.autopsy_file else None,
+                change_bindings=merged_bindings or None,
+                require_autopsy=bool(args.require_autopsy),
+                require_revise_binding=bool(args.require_revise_binding),
                 no_project_sync=bool(args.no_project_sync),
             )
         elif args.action == 'status':
@@ -209,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
             res = study.freeze(
                 root, entries_list, args.statement,
                 rebind_legacy=bool(args.rebind_legacy),
+                e15_message_id=args.e15_message_id,
+                e15_summary=args.e15_summary,
                 no_project_sync=bool(args.no_project_sync),
             )
         elif args.action == 'test':
@@ -236,7 +279,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == 'sync-project':
             res = study.sync_project(root, note=args.note, mark_rework=bool(args.mark_rework))
         else:
-            res = study.export_report(root)
+            res = study.export_report(
+                root,
+                e15_brief_path=Path(args.e15_brief) if args.e15_brief else None,
+            )
 
         print(json.dumps(res, ensure_ascii=False, allow_nan=False, indent=2))
         if isinstance(res, dict):

@@ -31,6 +31,12 @@
     "timeout_seconds": 600
   },
   "reference": "baseline",
+  "medai_gates": {
+    "track": "Track M",
+    "require_val_error_autopsy": true,
+    "require_revise_binding": true,
+    "require_ablation_binding": true
+  },
   "entries": [
     {
       "id": "baseline",
@@ -42,8 +48,25 @@
       "id": "proposed_v1",
       "role": "proposed",
       "description": "初版主方法",
+      "claim": "填写一句话核心贡献宣称（与对应消融/子群证据闭环绑定）",
+      "claim_type": "module",
+      "innovation_axis": "method",
+      "target_failure_mode": "填写针对的基线高发失效模式（与 val_error_autopsy.md 对齐）",
+      "target_val_subgroup": "hard_subgroup_key",
+      "required_controls": {
+        "ablation_entry": "ablation_no_module",
+        "target_subgroup_degradation_check": true,
+        "matched_budget_control_entry": null,
+        "matched_budget_rationale": "如等参量/同算力预算对照可行则填对照条目 id，否则简述不可行理由"
+      },
       "screening_command": ["{python}", "train.py", "--model", "proposed_v1", "--epochs", "5", "--seed", "{seed}", "--output-dir", "{output_dir}"],
       "command": ["{python}", "train.py", "--model", "proposed_v1", "--epochs", "30", "--seed", "{seed}", "--output-dir", "{output_dir}"]
+    },
+    {
+      "id": "ablation_no_module",
+      "role": "ablation",
+      "description": "移除核心模块的独立消融对照",
+      "command": ["{python}", "train.py", "--model", "ablation_no_module", "--epochs", "30", "--seed", "{seed}", "--output-dir", "{output_dir}"]
     }
   ],
   "seeds": [0, 1, 2],

@@ -35,14 +35,17 @@ description: Use when running a local medical-imaging AI experiment that co-evol
      & $PY -X utf8 $CTRL run --root $STUDY --entry baseline --seed 0 --phase formal
      ```
    - 遇到 OOM/报错/非零退出时，读取 `runs/<run-id>/train.log` 诊断修复代码后继续重跑（失败耗时自动计入总预算，不触发死锁停机）。
-   - **结果不理想 → 修订路线并协同更新计划书**：在固定患者划分、测试集与主指标定义的前提下，允许自由调整模型架构、损失函数、预处理/增强，以及**增删改消融条目与对比方法**。同步将 `00_plan/project-plan.md` 更新为最新可读版本后，调用 `revise`（控制器先归档旧计划书再更新，并自动复用未受影响的 Baseline 结果）：
+   - **Step 1.5 基线失效解剖（`val_error_autopsy.md`）与 `revise` 四元组绑定**：首轮 `baseline` 正式验证完成后、`controller.py revise` 迭代新路线前，须先在探索目录产出**仅基于验证集（显式声明纯验证集、零触碰锁定测试集）**的 `val_error_autopsy.md`（模板见 [val-error-autopsy-template.md](assets/val-error-autopsy-template.md)），解剖高发失效模式与难例子群；每次 `revise` 记录「改动项 → 针对的基线失效模式 → 目标受益验证子集 → 所属单一创新轴」（可选传 `--change-entry-id <entry_id>` 将单条内联改动显式绑定到目标实验条目 ID；在 `medai_gates` 开启对应开关，或 CLI 分别传 `--require-autopsy` 校验基线验证完成+纯验证集解剖、`--require-revise-binding` 校验四元组绑定；两者可联合使用，存量旧配置不启开关时 100% 向后兼容）：
      ```powershell
-     & $PY -X utf8 $CTRL revise --root $STUDY --summary "v1 未优于基线，改为方案 v2 并调整消融矩阵" --entries-json entries_v2.json --plan-file new_plan_v2.md
+     & $PY -X utf8 $CTRL revise --root $STUDY --summary "v1 未优于基线，改为方案 v2 并调整消融矩阵" --entries-json entries_v2.json --plan-file new_plan_v2.md --autopsy-file $STUDY\val_error_autopsy.md --change-item "边界感知多尺度融合" --target-failure-mode "小病灶低对比度边界漏检" --target-val-subgroup "small_lesion_low_contrast" --innovation-axis method --change-entry-id proposed --require-autopsy --require-revise-binding
      ```
-   - 达到预期目标、耗尽 `max_routes` / `max_training_seconds` 或到达 `deadline_utc` 时，调用 `export` 生成 [report.md](references/plan-sync.md) 并向作者总汇报各路线验证结果，**停下来等待作者选定最终路线**。
-4. **独立测试前核查 → 冻结 → 锁定测试 → 定稿收口**：
-   - 作者选定最终路线后，先运行零写入的 `snapshot` 获取执行身份摘要，再由独立只读核查者核验并登记绑定快照的 `pretest-check`（详见 [verification-and-testing.md](references/verification-and-testing.md)）；
-   - 执行 `freeze` 锁定最终条目（旧版缺快照的冻结状态在 `test_looks==0` 且 `tests==[]` 时可通过 `freeze --rebind-legacy` 安全迁移），再逐条目运行 `test`（仅报告，启动子进程后即永久消费配额；中断记录需显式 `reconcile-test`）；
+   - **消融「宣称-对照强绑定」规则**（详见 [config-and-protocol.md](references/config-and-protocol.md)）：① 模块创新（`module`）须含独立消融 + 目标失效子群退化验证 + 可行时等参量/同算力预算对照；② 损失/训练范式创新（`loss_or_training`）须含同骨干单变量对照；③ 数据增强/预处理创新（`augmentation_or_preprocessing`）须含已完成且可与状态对账的已知真值遮挡或模拟退化-还原对照（仅文本待办不可放行 `freeze`），否则须降级表述为常规工程预处理（`engineering_preprocessing`，且严禁归属或经 `revise` 继承 `method` 轴）；`Track C` 临床验证向标注 `clinical_validation`，不强造无意义模块消融。
+   - 达到预期目标、耗尽 `max_routes` / `max_training_seconds` 或到达 `deadline_utc` 时，调用 `export` 生成 [report.md](references/plan-sync.md)（自动包含**贡献-证据闭环摘要 Contribution-to-Evidence Map** 供下游 `Viz-Director` 与 `SCI-Writer` 使用）；在不可逆 `freeze` 前给 `Editorial-QA` 做 `E1.5` 预检时，**必须单独调用 `export --e15-brief <path>`**（仅生成并返回纯验证集独立简报，不计算、不写出也不返回含测试结果的 `report.json` / `report.md`）。
+4. **独立只读预检（T2 `snapshot` ∥ E1.5）→ 登记 `pretest-check` → 冻结 → 锁定测试 → 定稿收口**：
+   - 作者选定最终路线后、不可逆 `freeze` 之前，并行运行两项 **100% 零触碰锁定测试集** 的只读预检（详见 [verification-and-testing.md](references/verification-and-testing.md)）：
+     - **技术防泄漏核查（`Reviewer-QA` `T2` 只读 `snapshot`）**：由严格只读审查者运行零写入的 `controller.py snapshot` 获取执行身份摘要、核验划分/代码与验证产物一致性并签发 T2 `PASS` 凭据；收到该凭据后，由执行者（`MedAI-Lead`）登记绑定快照的有状态 `controller.py pretest-check`；
+     - **审稿完备度与期刊对标预检（`Editorial-QA` `E1.5`）**：与 `Reviewer-QA` `T2` 只读 `snapshot` 并行运行，**100% 零触碰锁定测试集**，**仅基于 `controller.py export --root $STUDY --e15-brief <out.md>` 导出的纯验证集独立简报**（严禁传入完整 `report.md`/`report.json`）、`val_error_autopsy.md` 与计划书高一档期刊 4 列对标卡，筛查最缺的 1–2 组对照或子群实验；待 `pretest-check` 登记后，将 `T2` 与 `E1.5` 结论一并呈交老板拍板 `freeze`。
+   - 执行 `freeze` 锁定最终条目（可附 `--e15-message-id` / `--e15-summary` 留痕；旧版缺快照的冻结状态在 `test_looks==0` 且 `tests==[]` 时可通过 `freeze --rebind-legacy` 安全迁移），再逐条目运行 `test`（仅报告，启动子进程后即永久消费配额；中断记录需显式 `reconcile-test`）；
    - 如需在 Colab/Drive 远端执行，可接入内置桥接脚本 `scripts/colab_bridge.py`（探索期剥离 `test` 分集并校验 `train_val_split_sha256`，导入产物时执行 `<2 MB` 分片重组、`<=2.9 MB` 上限、SHA-256 与 PHI 敏感列拦截）；
    - 全部冻结条目完成锁定测试后执行 `finalize`（未测完需显式审批例外参数；定稿后禁止一切新训练与测试），将 `00_plan/project-plan.md` 收口为**唯一干净的最终定稿路线**，同步 `01_analysis/README.md` 与 `PROJECT.md`。
 

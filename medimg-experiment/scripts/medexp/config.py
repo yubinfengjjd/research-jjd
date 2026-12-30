@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 
 from .common import is_windows_store_python, number, parse_utc, require, safe_path
+from .medai_gates import validate_entries_medai_metadata, validate_medai_gates_config
 
 ROLES = ('baseline', 'proposed', 'ablation', 'comparison')
 ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
@@ -36,7 +37,7 @@ def validate_command(command, label: str, required_placeholders: tuple[str, ...]
     return list(command)
 
 
-def validate_entries(entries, reference: str) -> list[dict]:
+def validate_entries(entries, reference: str, *, require_ablation_binding: bool = False) -> list[dict]:
     require(isinstance(entries, list) and entries, 'entries 必须至少包含一个实验条目')
     seen = set()
     by_id = {}
@@ -54,6 +55,7 @@ def validate_entries(entries, reference: str) -> list[dict]:
         by_id[eid] = entry
     require(reference in by_id and by_id[reference]['role'] == 'baseline',
             'reference 必须指向 entries 中一个 role="baseline" 的条目')
+    validate_entries_medai_metadata(entries, reference, require_ablation_binding=require_ablation_binding)
     return entries
 
 
@@ -115,8 +117,9 @@ def validate_config(cfg: dict) -> dict:
     else:
         _nonempty_str(test, 'rationale', 'test.rationale（不设锁定测试集时须说明原因）')
 
+    gates = validate_medai_gates_config(cfg)
     ref = _nonempty_str(cfg, 'reference', 'reference（参照基线条目 id）')
-    validate_entries(cfg.get('entries'), ref)
+    validate_entries(cfg.get('entries'), ref, require_ablation_binding=gates['require_ablation_binding'])
 
     seeds = cfg.get('seeds')
     require(isinstance(seeds, list) and len(seeds) >= 1 and len(seeds) == len(set(seeds))

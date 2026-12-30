@@ -28,14 +28,25 @@
 - `pretest-check --verdict pass` 默认要求至少提供 `--expect-snapshot-digest`、或 `--expect-route-id` + `--expect-split-hash` + `--expect-val-run-ids`、或 `--verdict-token-file`（与实时快照在锁内比对，任何篡改立即拒绝；仅旧兼容测试可使用 `--legacy-unverified`）。
 - 若核查返回 `block`，CLI 以非零退出码 `1` 返回；修复问题并在当前路线补跑受影响验证条目后重新执行 `pretest-check`。任何 `revise` 都会清空旧的 `pretest_check` 记录。
 
+## 1.5 冻结前 `Editorial-QA` `E1.5` 审稿完备度与期刊对标预检钩子（与 `T2` 只读 `snapshot` 并行）
+
+在不可逆的 `freeze` 锁测试集之前，与 `Reviewer-QA` `T2` 只读 `controller.py snapshot` 核查并行触发一次轻量级 **`Editorial-QA` `E1.5` 审稿完备度与期刊对标预检**（`Reviewer-QA` 与 `Editorial-QA` 均严格只读；收到 `Reviewer-QA` 签发的 T2 `PASS` 凭据后，由 `MedAI-Lead` 登记有状态 `controller.py pretest-check`，再将 T2 与 E1.5 结论一并呈报老板拍板 `freeze`）：
+
+- **100% 零触碰锁定测试集与物理输出隔离**：`E1.5` 严格只读且在 `test_looks == 0` 阶段运行，不读取测试集数据或任何测试指标；通过 `controller.py export --root $STUDY --e15-brief <out.md>` 导出独立纯验证集简报（`--e15-brief` 须指定独立简报路径，不可指向 `<STUDY>/report.md` 或 `<STUDY>/report.json`）——该模式**仅计算、仅写出并在 stdout 仅返回 `<out.md>` 纯验证集元数据**，不读取锁定测试成绩、绝不生成或覆盖 `report.json` / `report.md`（常规 `controller.py export` 不传 `--e15-brief` 时照常生成完整 `report.json` / `report.md` 及其第 6 节验证专节）。
+- **只读输入三件套**：① `controller.py export --root $STUDY --e15-brief <out.md>` 导出的独立纯验证集简报（含验证集贡献-证据闭环表与消融绑定核对提示；**严禁将完整 `report.md` / `report.json` 交给 `E1.5`**）；② Step 1.5 纯验证集基线失效解剖 `<STUDY>/val_error_autopsy.md`；③ `00_plan/project-plan.md` 中的 MedAI 定位轨、高一档期刊 4 列对标卡与四轴单归属自查。
+- **核心产出与决策门禁**：仅筛查最缺的 **1–2 组高价值对照或子群实验**（如缺失的同骨干/等预算对照或目标失效子群退化验证），与 `T2` 技术结论一同呈交老板拍板——若决定补跑则仍在验证集 `revise`/补测，确认无需补跑后再执行不可逆 `freeze`（`freeze` 支持可选 `--e15-message-id` 与 `--e15-summary` 留痕）。
+
 ## 2. 冻结与锁定测试（`freeze` → `test` → `finalize`）
 
 1. **作者确认冻结**：
    ```powershell
    & $PY -X utf8 $CTRL freeze --root $STUDY `
      --entries "baseline,proposed_v2,ablation_no_aux" `
-     --statement "作者审阅 v1/v2 验证集报告，确认冻结 v2 路线并执行锁定测试"
+     --statement "作者审阅 v1/v2 验证集报告及 T2/E1.5 结论，确认冻结 v2 路线并执行锁定测试" `
+     --e15-message-id "<e15_msg_id>" `
+     --e15-summary "E1.5 对标高一档期刊 4 列卡无缺漏关键对照"
    ```
+   - `--e15-message-id` 与 `--e15-summary` 均为可选留痕参数（存量调用省略时完全兼容）；若配置启用 `medai_gates.require_ablation_binding: true`，`freeze` 同时核验待冻结 `proposed` 条目所绑定的必选对照条目均已完成验证集运行。
    - 冻结后，控制器拒绝任何进一步的 `run` 与 `revise`。
    - 若遇到历史版本遗留的缺 `freeze_id`/`snapshot` 冻结状态（`status` 显示 `legacy_frozen_missing_snapshot: true`），`test` 会按 fail-closed 原则阻断；仅当 `test_looks == 0` 且 `tests == []` 时，可在重新完成绑定 `pretest-check` 后通过 `freeze --rebind-legacy` 安全迁移。
 2. **执行锁定测试集评估**：

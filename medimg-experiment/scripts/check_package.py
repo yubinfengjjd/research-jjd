@@ -47,6 +47,7 @@ def check(root) -> dict:
         'medexp/__init__.py',
         'medexp/common.py',
         'medexp/config.py',
+        'medexp/medai_gates.py',
         'medexp/process.py',
         'medexp/stats.py',
         'medexp/plan_sync.py',
@@ -55,6 +56,9 @@ def check(root) -> dict:
     for name in required_scripts:
         if not (root / 'scripts' / name).is_file():
             raise ValueError(f'Missing runtime file: scripts/{name}')
+
+    if not (root / 'assets' / 'val-error-autopsy-template.md').is_file():
+        raise ValueError('Missing template file: assets/val-error-autopsy-template.md')
 
     for name in ('synth_data.py', 'audit_split.py', 'train.py', 'evaluate_test.py'):
         if not (root / 'assets' / 'synthetic' / name).is_file():

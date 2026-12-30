@@ -32,7 +32,7 @@ from .common import (
 from .config import validate_command, validate_config, validate_entries
 from .plan_sync import archive_and_update_plan, find_project_root, sync_project_index
 from .process import OwnedProcess, check_process_liveness, get_process_create_token
-from . import stats
+from . import medai_gates, stats
 
 _IGNORED_CODE_DIRS = frozenset({
     '.git', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -1048,6 +1048,7 @@ def _summarize_entry_runs(root: Path, cfg: dict, entry_id: str, route_revision: 
         'median': stats.aggregate(vals, 'median', higher),
         'sd': stats.seed_sd(vals),
         'secondary': sec_summary,
+        'subgroups': medai_gates.summarize_subgroup_runs(ordered, pm, higher),
         'primary_metric': pm,
         'updated_at': timestamp(),
     }
@@ -1277,6 +1278,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
 
     # Parse result.json cleanly; never hard-crash the study on a failed run!
     metrics = {}
+    subgroup_metrics = {}
     primary_val = None
     artifacts = []
     notes = None
@@ -1301,6 +1303,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
                 for k, v in raw_metrics.items():
                     if isinstance(v, (int, float)) and not isinstance(v, bool):
                         metrics[k] = float(v)
+                subgroup_metrics = medai_gates.extract_subgroup_metrics(res, pm_name)
                 if isinstance(res.get('artifacts'), list):
                     artifacts = [str(x) for x in res['artifacts']]
                 if isinstance(res.get('notes'), str):
@@ -1323,6 +1326,7 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
         exit_code=exit_code,
         primary_value=primary_val,
         metrics=metrics,
+        subgroup_metrics=subgroup_metrics,
         artifacts=artifacts,
         notes=notes,
         cases_file=cases_file,
@@ -1353,12 +1357,50 @@ def run_entry(root: Path, entry_id: str, seed: int, phase: str = 'formal',
 # 4. revise (Plan <-> Experiment co-evolution)
 # ---------------------------------------------------------------------------
 
+def _verified_completed_val_runs(root: Path, state: dict, ref_id: str) -> tuple[list[str], set[str]]:
+    """Return (completed formal baseline run_ids, all completed validation run_ids) reconciled on disk."""
+    completed_val: set[str] = set()
+    runs_dir = root / 'runs'
+    if runs_dir.is_dir():
+        for rec_path in sorted(runs_dir.glob('*/record.json')):
+            try:
+                rec = read_json(rec_path)
+            except Exception:
+                continue
+            if rec.get('status') == 'completed' and not rec.get('invalidated') and rec.get('run_id'):
+                completed_val.add(str(rec['run_id']))
+
+    baseline_rids: list[str] = []
+    ref_info = (state.get('valid_entries') or {}).get(ref_id)
+    for rid in list((ref_info or {}).get('run_ids') or []):
+        rpath = runs_dir / rid / 'record.json'
+        if not rpath.is_file():
+            continue
+        try:
+            rrec = read_json(rpath)
+        except Exception:
+            continue
+        if (
+            rrec.get('entry') == ref_id
+            and rrec.get('phase') == 'formal'
+            and rrec.get('status') == 'completed'
+            and not rrec.get('invalidated')
+        ):
+            baseline_rids.append(rid)
+    return baseline_rids, completed_val
+
+
 def revise_route(root: Path, summary: str, entries_json: Path | None = None,
                  reference: str | None = None, hypothesis: str | None = None,
                  plan_file: Path | None = None,
                  reusable_entries: list[str] | None = None,
                  invalidate_entries: list[str] | None = None,
-                 *, no_project_sync: bool = False) -> dict:
+                 *,
+                 autopsy_file: Path | None = None,
+                 change_bindings: list[dict] | None = None,
+                 require_autopsy: bool = False,
+                 require_revise_binding: bool = False,
+                 no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     require(isinstance(summary, str) and summary.strip(), '必须写明本次修订路线的诊断原因与变动摘要')
     with locked(root):
@@ -1371,20 +1413,80 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
         next_rev = int(state['route_revision']) + 1
         require(next_rev <= max_routes, f'已达到授权路线修订上限（{max_routes} 轮）；请向作者汇报当前结果')
 
+        gates = medai_gates.validate_medai_gates_config(cfg)
+        need_autopsy = bool(require_autopsy or gates['require_val_error_autopsy'])
+        need_bindings = bool(require_revise_binding or gates['require_revise_binding'])
+
+        # Validate ALL preconditions strictly in memory BEFORE writing ANY file (zero side effects on rejection).
+        ref_id = cfg['reference']
+        baseline_rids, completed_val_rids = _verified_completed_val_runs(root, state, ref_id)
+        known_test_ids = {str(t['test_id']) for t in (state.get('tests') or []) if t.get('test_id')}
+
+        study_autopsy = root / 'val_error_autopsy.md'
+        autopsy_to_copy: tuple[Path, str] | None = None
+        if need_autopsy:
+            require(
+                bool(baseline_rids),
+                f'Step 1.5 基线失效解剖前置拦截：请先完成首轮基线 {ref_id} 的正式验证，'
+                f'并仅基于验证集（零触碰锁定测试集）产出 {study_autopsy.name}，再调用 revise',
+            )
+        if autopsy_file is not None:
+            src_autopsy = safe_path(autopsy_file)
+            autopsy_res = medai_gates.validate_val_error_autopsy(
+                src_autopsy,
+                valid_run_ids=completed_val_rids,
+                known_test_ids=known_test_ids,
+                baseline_run_ids=baseline_rids if need_autopsy else None,
+            )
+            if src_autopsy != study_autopsy:
+                autopsy_to_copy = (src_autopsy, src_autopsy.read_text(encoding='utf-8-sig'))
+        elif study_autopsy.is_file():
+            autopsy_res = medai_gates.validate_val_error_autopsy(
+                study_autopsy,
+                valid_run_ids=completed_val_rids,
+                known_test_ids=known_test_ids,
+                baseline_run_ids=baseline_rids if need_autopsy else None,
+            )
+        else:
+            if need_autopsy:
+                raise GateError(
+                    f'Step 1.5 基线失效解剖缺失：调用 revise 前须先在探索目录产出仅基于验证集（零触碰锁定测试集）的 '
+                    f'{study_autopsy.name}（或通过 --autopsy-file 传入）'
+                )
+            autopsy_res = {'path': str(study_autopsy), 'present': False, 'valid': None, 'sha256': None}
+
+        normalized_bindings = medai_gates.validate_change_bindings(change_bindings, required=need_bindings)
+
         old_entries = {e['id']: e for e in cfg['entries']}
         new_cfg = copy.deepcopy(cfg)
         if entries_json is not None:
             new_entries = read_json(entries_json)
             new_ref = reference or new_cfg['reference']
-            validate_entries(new_entries, new_ref)
+            validate_entries(new_entries, new_ref, require_ablation_binding=gates['require_ablation_binding'])
             new_cfg['entries'] = new_entries
             new_cfg['reference'] = new_ref
         elif reference is not None:
-            validate_entries(new_cfg['entries'], reference)
+            validate_entries(new_cfg['entries'], reference, require_ablation_binding=gates['require_ablation_binding'])
             new_cfg['reference'] = reference
 
         if hypothesis and hypothesis.strip():
             new_cfg['hypothesis'] = hypothesis.strip()
+
+        medai_gates.validate_revise_bindings_against_entries(new_cfg['entries'], normalized_bindings)
+
+        if plan_file is not None:
+            src_plan = safe_path(plan_file)
+            require(src_plan.is_file(), f'新计划书文件不存在: {src_plan}')
+            require(src_plan.read_text(encoding='utf-8-sig').strip(), '新计划书内容不能为空')
+
+        # All validations passed; now commit disk mutations cleanly.
+        if autopsy_to_copy is not None:
+            atomic_text(study_autopsy, autopsy_to_copy[1])
+            autopsy_res = {
+                **autopsy_res,
+                'path': str(study_autopsy),
+                'sha256': sha256_file(study_autopsy),
+            }
 
         new_entry_map = {e['id']: e for e in new_cfg['entries']}
         inv_set = set(invalidate_entries or [])
@@ -1404,6 +1506,8 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
         state['route_revision'] = next_rev
         state['valid_entries'] = kept_valid
         state['pretest_check'] = None  # Any route change requires a fresh pre-test check before freezing
+        if autopsy_res.get('present'):
+            state['val_error_autopsy'] = autopsy_res
         write_json(root / 'config.json', new_cfg)
 
         proj_root = find_project_root(root, state.get('project_root'))
@@ -1421,6 +1525,8 @@ def revise_route(root: Path, summary: str, entries_json: Path | None = None,
             'entries': [e['id'] for e in new_cfg['entries']],
             'reused_entries': reused,
             'invalidated_entries': sorted(inv_set),
+            'val_error_autopsy': autopsy_res,
+            'change_bindings': normalized_bindings,
             'code_commit': _git_head(safe_path(new_cfg['code_dir'])),
             'plan_sync': plan_sync_res,
         }
@@ -1702,7 +1808,10 @@ def pretest_check(
 # ---------------------------------------------------------------------------
 
 def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
-           *, rebind_legacy: bool = False, no_project_sync: bool = False) -> dict:
+           *, rebind_legacy: bool = False,
+           e15_message_id: str | None = None,
+           e15_summary: str | None = None,
+           no_project_sync: bool = False) -> dict:
     root = safe_path(root)
     with locked(root):
         state = load_state(root)
@@ -1746,6 +1855,20 @@ def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
             require(eid in valid and valid[eid].get('run_ids'), f'条目 {eid} 尚无有效的正式验证运行，不能冻结')
             frozen_runs[eid] = list(valid[eid]['run_ids'])
 
+        medai_gates.check_ablation_runs_for_freeze(
+            cfg, valid, list(entry_ids), routes=_load_routes(root),
+        )
+
+        e15_check = None
+        e15_id_clean = e15_message_id.strip() if isinstance(e15_message_id, str) and e15_message_id.strip() else None
+        e15_sum_clean = e15_summary.strip() if isinstance(e15_summary, str) and e15_summary.strip() else None
+        if e15_id_clean or e15_sum_clean:
+            e15_check = {
+                'message_id': e15_id_clean,
+                'summary': e15_sum_clean,
+                'recorded_at': timestamp(),
+            }
+
         current_snapshot = _compute_execution_snapshot(
             root, cfg, state,
             frozen_entries=list(entry_ids),
@@ -1770,6 +1893,7 @@ def freeze(root: Path, entry_ids: list[str] | None, statement: str | None,
             'run_ids_by_entry': frozen_runs,
             'statement': statement.strip(),
             'pretest_check': check,
+            'e15_check': e15_check,
             'code_commit': current_snapshot['code_identity']['git_short'],
             'code_sha256': current_snapshot['code_sha256'],
             'split_hash': current_snapshot['split_hash'],
@@ -2106,6 +2230,7 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
                         'seed': rseed,
                         'primary_value': pval,
                         'metrics': {k: float(v) for k, v in raw_metrics.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
+                        'subgroup_metrics': medai_gates.extract_subgroup_metrics(res, pm_name),
                         'cases_file': str(cases_p) if cases_p.is_file() else None,
                         'remote_run_id': res.get('remote_run_id'),
                     })
@@ -2133,6 +2258,7 @@ def run_test(root: Path, entry_id: str, rationale: str = '冻结最终路线后�
             'mean': stats.aggregate(vals, 'mean', higher),
             'median': stats.aggregate(vals, 'median', higher),
             'sd': stats.seed_sd(vals),
+            'subgroups': medai_gates.summarize_subgroup_runs(per_run, pm_name, higher),
             'per_run': per_run,
         }
 
@@ -2445,15 +2571,118 @@ def _optional_paired_ci(cfg: dict, runs_a: list[Path], runs_b: list[Path]) -> di
         return {'note': f'未计算配对 CI: {exc}'}
 
 
-def export_report(root: Path) -> dict:
+def _norm_canonical_path(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.path.realpath(os.fspath(path))))
+
+
+_E15_RESERVED_ROOT_FILES = frozenset({
+    'report.md',
+    'report.json',
+    'summary.json',
+    'state.json',
+    'config.json',
+    'study-config.json',
+    'routes.jsonl',
+    'val_error_autopsy.md',
+    'audit.json',
+    'pretest_check.json',
+    'freeze.json',
+    'snapshot.json',
+})
+_E15_RESERVED_SUBDIRS = frozenset({
+    'tests',
+    'runs',
+    'evidence',
+    'plans',
+    'snapshots',
+    '_archive',
+})
+_E15_RESERVED_STUDY_SUFFIXES = frozenset({'.json', '.jsonl', '.lock'})
+
+
+def _validate_e15_brief_target(root: Path, brief_target: Path) -> None:
+    """Block --e15-brief from overwriting or writing into controller-managed study files/dirs."""
+    norm_root = _norm_canonical_path(root)
+    norm_target = _norm_canonical_path(brief_target)
+
+    if norm_target == norm_root or brief_target.is_dir():
+        raise GateError(
+            f'--e15-brief 必须指向独立 Markdown 简报文件路径，禁止指向目录: {brief_target}'
+        )
+
+    try:
+        in_study_root = os.path.commonpath([norm_root, norm_target]) == norm_root
+    except ValueError:
+        in_study_root = False
+
+    if not in_study_root:
+        return
+
+    rel_parts = tuple(p.lower() for p in Path(os.path.relpath(norm_target, norm_root)).parts)
+    if not rel_parts:
+        raise GateError(
+            f'--e15-brief 必须指向独立 Markdown 简报文件路径，禁止指向研究根目录: {brief_target}'
+        )
+
+    if rel_parts[0] in _E15_RESERVED_SUBDIRS:
+        raise GateError(
+            f'--e15-brief 必须指向独立简报路径，禁止写入研究受管子目录 {rel_parts[0]}/: {brief_target}'
+        )
+
+    if len(rel_parts) == 1 and rel_parts[0] in _E15_RESERVED_ROOT_FILES:
+        raise GateError(
+            f'--e15-brief 必须指向独立简报路径，禁止覆盖研究目录保留文件 {rel_parts[0]}: {brief_target}'
+        )
+
+    suffix = Path(rel_parts[-1]).suffix.lower()
+    if suffix in _E15_RESERVED_STUDY_SUFFIXES:
+        raise GateError(
+            f'--e15-brief 产出 Markdown 简报，禁止写入研究目录受管数据/锁文件 ({suffix}): {brief_target}'
+        )
+
+
+def export_report(root: Path, *, e15_brief_path: Path | None = None) -> dict:
     root = safe_path(root)
     state = load_state(root)
     cfg = read_json(root / 'config.json')
     routes = _load_routes(root)
-    all_runs = [read_json(p) for p in sorted((root / 'runs').glob('*/record.json'))]
     pm = cfg['primary_metric']['name']
     ref_id = cfg['reference']
     valid = state.get('valid_entries', {})
+
+    # Dedicated physically-isolated E1.5 validation-only export path:
+    # NEVER reads/computes locked test scores, NEVER writes/modifies report.json, report.md,
+    # or any controller-managed receipt/state/subdir path under the study root,
+    # and returns ONLY validation-only metadata.
+    if e15_brief_path is not None:
+        brief_target = safe_path(e15_brief_path)
+        _validate_e15_brief_target(root, brief_target)
+        ablation_audit = medai_gates.check_ablation_runs_for_freeze(
+            cfg, valid, list((state.get('frozen') or {}).get('entries') or []),
+            routes=routes, enforce=False,
+        )
+        contrib_map_val = medai_gates.build_contribution_evidence_map(
+            cfg, state, routes, include_locked_test=False,
+        )
+        e15_brief = medai_gates.build_e15_prefreeze_brief(
+            root, cfg, state, routes, contrib_map_val, ablation_audit,
+        )
+        brief_md = [
+            f'# 冻结前 Editorial-QA E1.5 预检简报：{cfg["study_id"]}',
+            '',
+            *medai_gates.render_e15_prefreeze_markdown(e15_brief),
+        ]
+        atomic_text(brief_target, '\n'.join(brief_md) + '\n')
+        return {
+            'study_id': cfg['study_id'],
+            'status': state['status'],
+            'route_revision': state['route_revision'],
+            'e15_brief_md': str(brief_target),
+            'zero_touch_locked_test': True,
+            'locked_test_untouched_in_state': e15_brief['locked_test_untouched_in_state'],
+        }
+
+    all_runs = [read_json(p) for p in sorted((root / 'runs').glob('*/record.json'))]
 
     val_comparisons = {}
     if ref_id in valid:
@@ -2465,6 +2694,18 @@ def export_report(root: Path) -> dict:
             ci = _optional_paired_ci(cfg, cand_cases, ref_cases)
             if ci:
                 val_comparisons[eid] = ci
+
+    ablation_audit = medai_gates.check_ablation_runs_for_freeze(
+        cfg, valid, list((state.get('frozen') or {}).get('entries') or []),
+        routes=routes, enforce=False,
+    )
+    contrib_map = medai_gates.build_contribution_evidence_map(
+        cfg, state, routes, include_locked_test=True,
+    )
+    contrib_map_val = medai_gates.build_contribution_evidence_map(
+        cfg, state, routes, include_locked_test=False,
+    )
+    e15_brief = medai_gates.build_e15_prefreeze_brief(root, cfg, state, routes, contrib_map_val, ablation_audit)
 
     report_data = {
         'study_id': cfg['study_id'],
@@ -2483,6 +2724,9 @@ def export_report(root: Path) -> dict:
         'routes': routes,
         'valid_entries': valid,
         'validation_comparisons': val_comparisons,
+        'ablation_binding_audit': ablation_audit,
+        'contribution_evidence_map': contrib_map,
+        'e15_prefreeze_brief': e15_brief,
         'pretest_check': state.get('pretest_check'),
         'frozen': state.get('frozen'),
         'test_looks': state.get('test_looks', 0),
@@ -2510,6 +2754,25 @@ def export_report(root: Path) -> dict:
             f'| v{rt["route_revision"]} | {rt["time"][:19]} | {rt["summary"]} | '
             f'{", ".join(rt.get("reused_entries") or []) or "—"} | {", ".join(rt.get("entries") or [])} |'
         )
+
+    binding_rows = [
+        (rt['route_revision'], b)
+        for rt in routes
+        for b in (rt.get('change_bindings') or [])
+    ]
+    if binding_rows:
+        md += [
+            '',
+            '### 路线修订四元组绑定（改动项 → 基线失效模式 → 目标受益验证子集 → 所属单一创新轴）',
+            '',
+            '| 路线 | 改动项 | 针对的基线失效模式 | 目标受益验证子集 | 所属单一创新轴 |',
+            '|---|---|---|---|---|',
+        ]
+        for rev_no, b in binding_rows:
+            md.append(
+                f'| v{rev_no} | {b["change"]} | {b["target_failure_mode"]} | '
+                f'`{b["target_val_subgroup"]}` | {medai_gates.axis_display_label(b["innovation_axis"])} |'
+            )
 
     md += [
         '',
@@ -2581,7 +2844,19 @@ def export_report(root: Path) -> dict:
             f'{r["seed"]} | {r["status"]} | {r.get("elapsed_seconds", 0):.1f} | {pv} | {note} |'
         )
 
+    md += [
+        '',
+        '## 5. 贡献-证据闭环摘要（Contribution-to-Evidence Map）',
+        '',
+        *medai_gates.render_contribution_evidence_markdown(contrib_map, pm, include_locked_test=True),
+        '',
+        '## 6. 冻结前 E1.5 审稿完备度预检简报（仅验证集，零触碰锁定测试集）',
+        '',
+        *medai_gates.render_e15_prefreeze_markdown(e15_brief),
+    ]
+
     atomic_text(root / 'report.md', '\n'.join(md) + '\n')
+
     return {
         'report_json': str(root / 'report.json'),
         'report_md': str(root / 'report.md'),
