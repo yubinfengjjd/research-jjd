@@ -12,7 +12,7 @@
 | `code_dir` | 实验代码目录绝对路径（控制器直接以此为工作目录运行，不强制拷贝白名单） | 固定 |
 | `primary_metric` | `{name, direction ("higher"\|"lower"), target (可选)}`；保证多轮路线横向可比 | **`name` 与 `direction` 锁死** |
 | `secondary_metrics` | 可选辅助指标列表 `[{name, direction}]` | 可扩展 |
-| `data` / `split_audit` | 只读数据路径、分组单位（如 `patient_id`）及防泄漏审计命令 | **审计通过后锁死 `split_hash`** |
+| `data` / `split_audit` | 只读数据路径、分组单位（如 `patient_id`）、防泄漏审计命令及可选布尔开关 `split_audit.verify_on_snapshot`（默认 `false`；设为 `true` 时只读 `snapshot` 也零写入调用 `ME_PHASE=audit_verify` 校验冻前制品完整性） | **审计通过后锁死 `split_hash`** |
 | `test` | `policy: "locked"`（附冻结测试命令）或 `"none"`（附理由） | **探索期严格禁止运行** |
 | `reference` / `entries` | 参照基线 ID 与实验条目列表（`baseline` / `proposed` / `ablation` / `comparison`） | **可随 `revise` 自由增删改** |
 | `seeds` | 正式评估推荐 `>= 3` 个不重复整数 seed | 可按需跑指定 seed |

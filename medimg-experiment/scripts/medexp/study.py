@@ -533,6 +533,45 @@ def _resolve_split_reference_path(cfg: dict, state: dict) -> Path | None:
     return None
 
 
+def _external_temp_parent(root: Path, cfg: dict, state: dict) -> str:
+    """Locate an existing system temp base directory strictly outside study/code/project roots."""
+    forbidden: list[Path] = [safe_path(root), safe_path(cfg['code_dir'])]
+    for raw in (state.get('project_root'), cfg.get('project_root')):
+        if raw:
+            try:
+                forbidden.append(safe_path(raw))
+            except (OSError, GateError):
+                pass
+    try:
+        discovered_proj = find_project_root(root, state.get('project_root') or cfg.get('project_root'))
+        if discovered_proj is not None:
+            forbidden.append(safe_path(discovered_proj))
+    except (OSError, GateError):
+        pass
+
+    candidates: list[Path] = []
+    for key in ('TMPDIR', 'TEMP', 'TMP'):
+        val = os.environ.get(key)
+        if val and val.strip():
+            candidates.append(Path(val.strip()))
+    candidates.append(Path(tempfile.gettempdir()))
+    if os.name == 'nt':
+        local_app = os.environ.get('LOCALAPPDATA')
+        if local_app:
+            candidates.append(Path(local_app) / 'Temp')
+    else:
+        candidates.extend((Path('/tmp'), Path('/var/tmp')))
+
+    for cand in candidates:
+        try:
+            res = safe_path(cand)
+        except (OSError, GateError):
+            continue
+        if res.is_dir() and not any(res == f or res.is_relative_to(f) for f in forbidden):
+            return str(res)
+    raise GateError('无法定位课题目录之外的系统临时目录，拒绝执行只读实时划分校验')
+
+
 def _compute_split_identity(root: Path, cfg: dict, state: dict, *, run_live_audit: bool = True) -> dict:
     audit_rec = state.get('audit')
     require(isinstance(audit_rec, dict) and audit_rec.get('passed') and audit_rec.get('path'),
@@ -572,13 +611,21 @@ def _compute_split_identity(root: Path, cfg: dict, state: dict, *, run_live_audi
                 )
 
     if run_live_audit:
-        # Re-run split_audit.command freshly into a temporary directory to detect live split drift on disk.
+        # Re-run split_audit.command freshly into an external temp directory to detect live split/artifact drift.
         py = str(safe_path(cfg['environment']['python']))
-        with tempfile.TemporaryDirectory(prefix='medexp-split-verify-') as tmp_dir:
+        tmp_parent = _external_temp_parent(root, cfg, state)
+        with tempfile.TemporaryDirectory(prefix='medexp-split-verify-', dir=tmp_parent) as tmp_dir:
             tmp_out = Path(tmp_dir) / 'split-audit-live.json'
             tmp_log = Path(tmp_dir) / 'split-audit-live.log'
             argv = _expand_argv(cfg['split_audit']['command'], {'{python}': py, '{output}': str(tmp_out)})
-            env = _build_env(cfg, {'ME_PHASE': 'audit_verify', 'ME_STUDY_ROOT': str(root)})
+            env = _build_env(cfg, {
+                'ME_PHASE': 'audit_verify',
+                'ME_STUDY_ROOT': str(root),
+                'PYTHONDONTWRITEBYTECODE': '1',
+                'TMP': str(tmp_dir),
+                'TEMP': str(tmp_dir),
+                'TMPDIR': str(tmp_dir),
+            })
             proc = OwnedProcess(argv, str(safe_path(cfg['code_dir'])), env, str(tmp_log))
             try:
                 code = proc.wait(timeout=float(cfg['split_audit'].get('timeout_seconds', 120)))
@@ -587,7 +634,16 @@ def _compute_split_identity(root: Path, cfg: dict, state: dict, *, run_live_audi
                 raise GateError('实时校验 split_hash 时划分审计脚本超时')
             finally:
                 proc.close()
-            require(code == 0, f'实时校验 split_hash 失败：划分审计脚本退出码 {code}')
+            if code != 0:
+                detail = ''
+                try:
+                    detail = tmp_log.read_text(encoding='utf-8', errors='replace').strip()[-500:]
+                except OSError:
+                    pass
+                msg = f'实时校验 split_hash 失败：划分审计脚本退出码 {code}'
+                if detail:
+                    msg = f'{msg}：{detail}'
+                raise GateError(msg)
             require(tmp_out.is_file(), '实时校验 split_hash 失败：划分审计脚本未生成输出 JSON')
             live_data = read_json(tmp_out)
             _, live_split_hash, live_tv_sha, _ = _parse_and_validate_split_audit(live_data, cfg)
@@ -1612,7 +1668,9 @@ def snapshot(root: Path) -> dict:
     state = load_state(root)
     cfg = read_json(root / 'config.json')
     require(state.get('audit') and state['audit'].get('passed'), '划分审计尚未通过，无法生成执行身份快照')
-    snap = _compute_execution_snapshot(root, cfg, state, run_live_audit=False)
+    audit_cfg = cfg.get('split_audit') if isinstance(cfg, dict) else None
+    verify_on_snapshot = bool(audit_cfg.get('verify_on_snapshot', False)) if isinstance(audit_cfg, dict) else False
+    snap = _compute_execution_snapshot(root, cfg, state, run_live_audit=verify_on_snapshot)
     return {
         'study_id': state['study_id'],
         'route_id': snap['route_id'],

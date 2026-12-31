@@ -2167,6 +2167,302 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             self.assertEqual(r.returncode, 1, f'Missing {missing_key} must exit 1: {r.stdout}\n{r.stderr}')
             self.assertFalse((out_d / 'result.json').exists(), f'result.json must not exist when {missing_key} missing')
 
+    def test_split_audit_verify_on_snapshot_config_validation(self):
+        """validate_config accepts omitted/bool verify_on_snapshot and rejects any non-bool value."""
+        from medexp.config import validate_config
+
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        self.assertIs(validate_config(cfg), cfg)
+
+        for valid_val in (False, True):
+            c_ok = json.loads(json.dumps(cfg))
+            c_ok['split_audit']['verify_on_snapshot'] = valid_val
+            self.assertIs(validate_config(c_ok), c_ok)
+
+        for bad_val in ('true', 'false', 1, 0, None, [], {}):
+            c_bad = json.loads(json.dumps(cfg))
+            c_bad['split_audit']['verify_on_snapshot'] = bad_val
+            with self.assertRaises(GateError) as ctx:
+                validate_config(c_bad)
+            self.assertIn('verify_on_snapshot', str(ctx.exception))
+
+        # Tampered config.json on disk with non-bool verify_on_snapshot MUST fail snapshot without running audit
+        audit_log = self.tmp / 'nonbool_audit_calls.jsonl'
+        (self.code / 'audit_split.py').write_text(
+            'import argparse, json, os\n'
+            'from pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--output", required=True)\n'
+            'p.add_argument("--split-file", required=True)\n'
+            'p.add_argument("--call-log", required=True)\n'
+            'args = p.parse_args()\n'
+            'with Path(args.call_log).open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(json.dumps({"phase": os.environ.get("ME_PHASE")}) + "\\n")\n'
+            'data = json.loads(Path(args.split_file).read_text(encoding="utf-8"))\n'
+            'Path(args.output).write_text(json.dumps(data) + "\\n", encoding="utf-8")\n',
+            encoding='utf-8',
+        )
+        c_run = _make_config(self.project, self.code, self.data, self.plan)
+        c_run['study_id'] = 'nonbool-snap-study'
+        c_run['seeds'] = [0]
+        c_run['data']['split_reference'] = str(self.split_file)
+        c_run['split_audit']['command'] = [
+            '{python}', 'audit_split.py', '--output', '{output}',
+            '--split-file', str(self.split_file), '--call-log', str(audit_log),
+        ]
+        cfg_path = self.tmp / 'nonbool-cfg.json'
+        write_json(cfg_path, c_run)
+        study.init(self.study_root, cfg_path, authorization='nonbool test')
+        study.audit(self.study_root)
+        calls_after_audit = len(audit_log.read_text(encoding='utf-8').splitlines())
+        self.assertEqual(calls_after_audit, 1)
+
+        disk_cfg = read_json(self.study_root / 'config.json')
+        disk_cfg['split_audit']['verify_on_snapshot'] = 'true'
+        write_json(self.study_root / 'config.json', disk_cfg)
+        r_bad = self._run_cli('snapshot', '--root', str(self.study_root))
+        self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
+        self.assertIn('verify_on_snapshot', r_bad.stdout)
+        self.assertEqual(len(audit_log.read_text(encoding='utf-8').splitlines()), 1,
+                         'Invalid verify_on_snapshot must fail validation before spawning audit_verify')
+
+    def test_split_audit_verify_on_snapshot_default_omitted_skips_live_audit(self):
+        """When split_audit.verify_on_snapshot is omitted (or False), snapshot MUST NOT spawn live audit."""
+        audit_log = self.tmp / 'default_audit_calls.jsonl'
+        (self.code / 'audit_split.py').write_text(
+            'import argparse, json, os\n'
+            'from pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--output", required=True)\n'
+            'p.add_argument("--split-file", required=True)\n'
+            'p.add_argument("--call-log", required=True)\n'
+            'args = p.parse_args()\n'
+            'with Path(args.call_log).open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(json.dumps({"phase": os.environ.get("ME_PHASE")}) + "\\n")\n'
+            'data = json.loads(Path(args.split_file).read_text(encoding="utf-8"))\n'
+            'Path(args.output).write_text(json.dumps(data) + "\\n", encoding="utf-8")\n',
+            encoding='utf-8',
+        )
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'default-snap-study'
+        cfg['seeds'] = [0]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit']['command'] = [
+            '{python}', 'audit_split.py', '--output', '{output}',
+            '--split-file', str(self.split_file), '--call-log', str(audit_log),
+        ]
+        self.assertNotIn('verify_on_snapshot', cfg['split_audit'])
+        cfg_path = self.tmp / 'default-snap-cfg.json'
+        write_json(cfg_path, cfg)
+        study.init(self.study_root, cfg_path, authorization='default snap test')
+        study.audit(self.study_root)
+        self.assertEqual(len(audit_log.read_text(encoding='utf-8').splitlines()), 1)
+
+        r_snap = self._run_cli('snapshot', '--root', str(self.study_root))
+        self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
+        calls = [json.loads(ln) for ln in audit_log.read_text(encoding='utf-8').splitlines() if ln.strip()]
+        self.assertEqual(len(calls), 1, 'Default omitted verify_on_snapshot must NOT call audit_verify')
+        self.assertEqual(calls[0]['phase'], 'audit')
+
+        # Explicit False behaves identically
+        disk_cfg = read_json(self.study_root / 'config.json')
+        disk_cfg['split_audit']['verify_on_snapshot'] = False
+        write_json(self.study_root / 'config.json', disk_cfg)
+        r_snap_f = self._run_cli('snapshot', '--root', str(self.study_root))
+        self.assertEqual(r_snap_f.returncode, 0, r_snap_f.stdout + r_snap_f.stderr)
+        calls_f = [json.loads(ln) for ln in audit_log.read_text(encoding='utf-8').splitlines() if ln.strip()]
+        self.assertEqual(len(calls_f), 1, 'Explicit verify_on_snapshot=False must NOT call audit_verify')
+
+    def test_split_audit_verify_on_snapshot_true_zero_writes_and_rejects_tampered_artifact(self):
+        """When split_audit.verify_on_snapshot is True:
+        1) Valid fixture snapshot exits 0, calls ME_PHASE=audit_verify with PYTHONDONTWRITEBYTECODE=1
+           and external TMP/TEMP outside study/project/code roots, and leaves project tree 100% unchanged
+           (zero .control.lock, zero __pycache__, zero temp files);
+        2) Tampered registered artifact (tau_95 modified, embedded calibration_digest unchanged) and
+           missing artifact are rejected at snapshot (exit 1) with diagnostic reason and zero writes."""
+        audit_log = self.tmp / 'verify_snap_calls.jsonl'
+        ext_tmp = self.tmp / 'ext_system_tmp'
+        ext_tmp.mkdir()
+
+        # Sibling module imported by audit_split.py to verify PYTHONDONTWRITEBYTECODE=1 blocks __pycache__
+        (self.code / 'cal_verify_helper.py').write_text(
+            'import hashlib, json\n'
+            'from pathlib import Path\n'
+            'def verify_calibrations(study_root: Path) -> None:\n'
+            '    state = json.loads((study_root / "state.json").read_text(encoding="utf-8"))\n'
+            '    for eid, info in (state.get("valid_entries") or {}).items():\n'
+            '        for rid in info.get("run_ids") or []:\n'
+            '            cal_path = study_root / "runs" / rid / "calibration.json"\n'
+            '            if not cal_path.is_file():\n'
+            '                raise RuntimeError(f"missing calibration artifact: {cal_path.name}")\n'
+            '            doc = json.loads(cal_path.read_text(encoding="utf-8"))\n'
+            '            expected = hashlib.sha256(f"tau_95={doc[\'tau_95\']:.6f}".encode("utf-8")).hexdigest()\n'
+            '            if doc.get("calibration_digest") != expected:\n'
+            '                raise RuntimeError("calibration_digest mismatch")\n',
+            encoding='utf-8',
+        )
+        (self.code / 'audit_split.py').write_text(
+            'import argparse, json, os, sys, tempfile\n'
+            'from pathlib import Path\n'
+            'from cal_verify_helper import verify_calibrations\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--output", required=True)\n'
+            'p.add_argument("--split-file", required=True)\n'
+            'p.add_argument("--call-log", required=True)\n'
+            'args = p.parse_args()\n'
+            'phase = os.environ.get("ME_PHASE")\n'
+            'with tempfile.NamedTemporaryFile(prefix="audit-scratch-", delete=False) as tf:\n'
+            '    tf.write(b"ok")\n'
+            '    scratch_path = tf.name\n'
+            'with Path(args.call_log).open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(json.dumps({\n'
+            '        "phase": phase,\n'
+            '        "dont_write_bytecode": sys.dont_write_bytecode,\n'
+            '        "env_dont_write_bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE"),\n'
+            '        "tmp": os.environ.get("TMP"),\n'
+            '        "temp": os.environ.get("TEMP"),\n'
+            '        "tmpdir": os.environ.get("TMPDIR"),\n'
+            '        "scratch_path": scratch_path,\n'
+            '    }) + "\\n")\n'
+            'if phase == "audit_verify":\n'
+            '    try:\n'
+            '        verify_calibrations(Path(os.environ["ME_STUDY_ROOT"]))\n'
+            '    except RuntimeError as exc:\n'
+            '        sys.stderr.write(str(exc) + "\\n")\n'
+            '        raise SystemExit(2)\n'
+            'data = json.loads(Path(args.split_file).read_text(encoding="utf-8"))\n'
+            'Path(args.output).write_text(json.dumps(data) + "\\n", encoding="utf-8")\n',
+            encoding='utf-8',
+        )
+
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'verify-snap-study'
+        cfg['seeds'] = [0]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit'] = {
+            'command': [
+                '{python}', 'audit_split.py', '--output', '{output}',
+                '--split-file', str(self.split_file), '--call-log', str(audit_log),
+            ],
+            'timeout_seconds': 30,
+            'verify_on_snapshot': True,
+        }
+        cfg_path = self.tmp / 'verify-snap-cfg.json'
+        write_json(cfg_path, cfg)
+
+        study.init(self.study_root, cfg_path, authorization='verify_on_snapshot test')
+        study.audit(self.study_root)
+        study.run_entry(self.study_root, 'baseline', 0, phase='formal')
+
+        run_id = load_state(self.study_root)['valid_entries']['baseline']['run_ids'][0]
+        cal_path = self.study_root / 'runs' / run_id / 'calibration.json'
+        tau_ok = 0.42
+        digest_ok = hashlib.sha256(f'tau_95={tau_ok:.6f}'.encode('utf-8')).hexdigest()
+        write_json(cal_path, {'tau_95': tau_ok, 'calibration_digest': digest_ok})
+
+        # Clean .control.lock and any __pycache__ before snapshot zero-write assertions
+        lock_file = self.study_root / '.control.lock'
+        if lock_file.exists():
+            lock_file.unlink()
+        for pyc_dir in list(self.project.rglob('__pycache__')):
+            shutil.rmtree(pyc_dir, ignore_errors=True)
+
+        def _tree_fingerprint(base: Path) -> tuple[list[str], dict[str, tuple[int, str]]]:
+            dirs = sorted(p.relative_to(base).as_posix() for p in base.rglob('*') if p.is_dir())
+            files = {
+                p.relative_to(base).as_posix(): (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+                for p in sorted(base.rglob('*')) if p.is_file()
+            }
+            return dirs, files
+
+        ctrl = SCRIPTS_DIR / 'controller.py'
+        # Caller intentionally sets PYTHONDONTWRITEBYTECODE='' and points TMPDIR/TMP inside study/code roots
+        # while TEMP is external; controller MUST enforce PYTHONDONTWRITEBYTECODE=1 and external temp dir.
+        caller_env = dict(os.environ)
+        caller_env['PYTHONDONTWRITEBYTECODE'] = ''
+        caller_env['TMPDIR'] = str(self.code)
+        caller_env['TMP'] = str(self.study_root)
+        caller_env['TEMP'] = str(ext_tmp)
+
+        before_ok = _tree_fingerprint(self.project)
+        r_ok = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(ctrl), 'snapshot', '--root', str(self.study_root)],
+            env=caller_env, capture_output=True, text=True, encoding='utf-8',
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        after_ok = _tree_fingerprint(self.project)
+        self.assertEqual(before_ok, after_ok, 'verify_on_snapshot=True snapshot MUST perform ZERO project writes')
+        self.assertFalse(lock_file.exists(), 'snapshot MUST NOT recreate .control.lock')
+        self.assertEqual(list(self.project.rglob('__pycache__')), [], 'snapshot MUST NOT create __pycache__')
+
+        calls = [json.loads(ln) for ln in audit_log.read_text(encoding='utf-8').splitlines() if ln.strip()]
+        self.assertEqual(len(calls), 2)
+        last = calls[-1]
+        self.assertEqual(last['phase'], 'audit_verify')
+        self.assertTrue(last['dont_write_bytecode'])
+        self.assertEqual(last['env_dont_write_bytecode'], '1')
+        self.assertEqual(last['tmp'], last['temp'])
+        self.assertEqual(last['tmp'], last['tmpdir'])
+        used_tmp = Path(last['tmp']).resolve()
+        self.assertFalse(used_tmp.is_relative_to(self.project.resolve()),
+                         f'audit_verify temp dir must be outside project_root: {used_tmp}')
+        self.assertTrue(used_tmp.is_relative_to(ext_tmp.resolve()),
+                        f'audit_verify temp dir should use external temp base {ext_tmp}: {used_tmp}')
+        self.assertFalse(used_tmp.exists(), 'audit_verify TemporaryDirectory must be cleaned up after snapshot')
+
+        # Returned snapshot_digest must have exact parity with pretest-check
+        snap = json.loads(r_ok.stdout)
+        r_pre = self._run_cli(
+            'pretest-check', '--root', str(self.study_root),
+            '--reviewer', 'qa-snap-hook', '--verdict', 'pass', '--summary', 'parity verified',
+            '--expect-snapshot-digest', snap['snapshot_digest'],
+            '--qa-message-id', 'msg-snap-hook-1',
+        )
+        self.assertEqual(r_pre.returncode, 0, r_pre.stdout + r_pre.stderr)
+
+        # Clean .control.lock created by pretest-check before testing tamper rejection zero-writes
+        if lock_file.exists():
+            lock_file.unlink()
+
+        # Negative case 1 (R1-B3a): mutate tau_95 while keeping embedded calibration_digest unchanged
+        write_json(cal_path, {'tau_95': 0.55, 'calibration_digest': digest_ok})
+        before_tamper = _tree_fingerprint(self.project)
+        r_tamper = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(ctrl), 'snapshot', '--root', str(self.study_root)],
+            env=caller_env, capture_output=True, text=True, encoding='utf-8',
+        )
+        self.assertEqual(r_tamper.returncode, 1, f'Tampered artifact MUST fail snapshot: {r_tamper.stdout}')
+        self.assertIn('calibration_digest mismatch', r_tamper.stdout)
+        self.assertEqual(before_tamper, _tree_fingerprint(self.project),
+                         'Rejected snapshot MUST perform ZERO writes to project')
+        self.assertFalse(lock_file.exists())
+        self.assertEqual(list(self.project.rglob('__pycache__')), [])
+
+        # Negative case 2: missing calibration artifact
+        cal_path.unlink()
+        before_missing = _tree_fingerprint(self.project)
+        r_missing = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(ctrl), 'snapshot', '--root', str(self.study_root)],
+            env=caller_env, capture_output=True, text=True, encoding='utf-8',
+        )
+        self.assertEqual(r_missing.returncode, 1, f'Missing artifact MUST fail snapshot: {r_missing.stdout}')
+        self.assertIn('missing calibration artifact', r_missing.stdout)
+        self.assertEqual(before_missing, _tree_fingerprint(self.project))
+
+        # Direct check of _external_temp_parent OS fallback when ALL TMPDIR/TEMP/TMP point inside study_root
+        fake_local = self.tmp / 'fake_localappdata'
+        (fake_local / 'Temp').mkdir(parents=True)
+        with mock.patch.dict(os.environ, {
+            'TMPDIR': str(self.study_root),
+            'TEMP': str(self.study_root),
+            'TMP': str(self.code),
+            'LOCALAPPDATA': str(fake_local),
+        }, clear=False), mock.patch.object(tempfile, 'gettempdir', return_value=str(self.study_root)):
+            picked = Path(study._external_temp_parent(
+                self.study_root, read_json(self.study_root / 'config.json'), load_state(self.study_root),
+            )).resolve()
+            self.assertFalse(picked.is_relative_to(self.project.resolve()))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -106,6 +106,8 @@ def validate_config(cfg: dict) -> dict:
     require(isinstance(audit, dict), '缺少 split_audit 配置（划分防泄漏是固定红线）')
     validate_command(audit.get('command'), 'split_audit.command', required_placeholders=('{output}',))
     number(audit.get('timeout_seconds', 120), 'split_audit.timeout_seconds', positive=True)
+    require(isinstance(audit.get('verify_on_snapshot', False), bool),
+            'split_audit.verify_on_snapshot 必须为布尔值')
 
     test = cfg.get('test')
     require(isinstance(test, dict) and test.get('policy') in ('locked', 'none'),
