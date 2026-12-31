@@ -533,8 +533,8 @@ def _resolve_split_reference_path(cfg: dict, state: dict) -> Path | None:
     return None
 
 
-def _external_temp_parent(root: Path, cfg: dict, state: dict) -> str:
-    """Locate an existing system temp base directory strictly outside study/code/project roots."""
+def _external_temp_candidates(root: Path, cfg: dict, state: dict) -> list[Path]:
+    """Return existing system temp dirs strictly outside study/code/project roots without probing disk."""
     forbidden: list[Path] = [safe_path(root), safe_path(cfg['code_dir'])]
     for raw in (state.get('project_root'), cfg.get('project_root')):
         if raw:
@@ -549,27 +549,50 @@ def _external_temp_parent(root: Path, cfg: dict, state: dict) -> str:
     except (OSError, GateError):
         pass
 
-    candidates: list[Path] = []
+    raw_candidates: list[Path] = []
     for key in ('TMPDIR', 'TEMP', 'TMP'):
         val = os.environ.get(key)
         if val and val.strip():
-            candidates.append(Path(val.strip()))
-    candidates.append(Path(tempfile.gettempdir()))
+            raw_candidates.append(Path(val.strip()))
     if os.name == 'nt':
         local_app = os.environ.get('LOCALAPPDATA')
-        if local_app:
-            candidates.append(Path(local_app) / 'Temp')
+        if local_app and local_app.strip():
+            raw_candidates.append(Path(local_app.strip()) / 'Temp')
+        user_prof = os.environ.get('USERPROFILE')
+        if user_prof and user_prof.strip():
+            raw_candidates.append(Path(user_prof.strip()) / 'AppData' / 'Local' / 'Temp')
+        sys_root = os.environ.get('SYSTEMROOT') or os.environ.get('WINDIR') or r'C:\Windows'
+        raw_candidates.append(Path(sys_root) / 'Temp')
+        raw_candidates.extend((Path(r'C:\TEMP'), Path(r'C:\TMP')))
     else:
-        candidates.extend((Path('/tmp'), Path('/var/tmp')))
+        raw_candidates.extend((Path('/tmp'), Path('/var/tmp'), Path('/usr/tmp')))
 
-    for cand in candidates:
+    external: list[Path] = []
+    seen: set[str] = set()
+    for cand in raw_candidates:
         try:
             res = safe_path(cand)
         except (OSError, GateError):
             continue
-        if res.is_dir() and not any(res == f or res.is_relative_to(f) for f in forbidden):
-            return str(res)
-    raise GateError('无法定位课题目录之外的系统临时目录，拒绝执行只读实时划分校验')
+        if any(res == f or res.is_relative_to(f) for f in forbidden):
+            continue
+        key = _norm_realpath(res)
+        if key in seen:
+            continue
+        seen.add(key)
+        if res.is_dir():
+            external.append(res)
+    return external
+
+
+def _create_external_temp_dir(root: Path, cfg: dict, state: dict) -> tempfile.TemporaryDirectory:
+    """Create a TemporaryDirectory strictly outside study/code/project roots without calling gettempdir()."""
+    for ext_dir in _external_temp_candidates(root, cfg, state):
+        try:
+            return tempfile.TemporaryDirectory(prefix='medexp-split-verify-', dir=str(ext_dir))
+        except OSError:
+            continue
+    raise GateError('无法定位课题目录之外的可写系统临时目录，拒绝执行只读实时划分校验')
 
 
 def _compute_split_identity(root: Path, cfg: dict, state: dict, *, run_live_audit: bool = True) -> dict:
@@ -613,8 +636,7 @@ def _compute_split_identity(root: Path, cfg: dict, state: dict, *, run_live_audi
     if run_live_audit:
         # Re-run split_audit.command freshly into an external temp directory to detect live split/artifact drift.
         py = str(safe_path(cfg['environment']['python']))
-        tmp_parent = _external_temp_parent(root, cfg, state)
-        with tempfile.TemporaryDirectory(prefix='medexp-split-verify-', dir=tmp_parent) as tmp_dir:
+        with _create_external_temp_dir(root, cfg, state) as tmp_dir:
             tmp_out = Path(tmp_dir) / 'split-audit-live.json'
             tmp_log = Path(tmp_dir) / 'split-audit-live.log'
             argv = _expand_argv(cfg['split_audit']['command'], {'{python}': py, '{output}': str(tmp_out)})
@@ -1663,7 +1685,7 @@ def status(root: Path) -> dict:
 
 
 def snapshot(root: Path) -> dict:
-    """Strictly read-only execution identity snapshot with ZERO file writes (no lock/temp files)."""
+    """Read-only execution identity snapshot with ZERO writes inside study/project tree (no lock/temp files in study; optional verify_on_snapshot uses external temp dir)."""
     root = safe_path(root)
     state = load_state(root)
     cfg = read_json(root / 'config.json')

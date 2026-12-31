@@ -24,7 +24,7 @@
   --checked-files "train.py,audit_split.py,evaluate_test.py"
 ```
 
-- `snapshot` 严格只读零写入（不创建锁文件、临时文件或修改 `state.json`），返回 `snapshot_digest`、`code_sha256`、`config_sha256`、`split_hash`、`train_val_split_sha256`、`val_run_ids` 等摘要。
+- `snapshot` 对课题树严格只读零写入（不创建 `.control.lock`、不在课题树内创建临时文件，也不修改 `state.json`），返回 `snapshot_digest`、`code_sha256`、`config_sha256`、`split_hash`、`train_val_split_sha256`、`val_run_ids` 等摘要；若配置开启 `split_audit.verify_on_snapshot: true`，控制器仅在课题外部系统临时工作区运行 `ME_PHASE=audit_verify` 校验（并强制注入 `PYTHONDONTWRITEBYTECODE=1` 与外部 `TMP`/`TEMP`/`TMPDIR`），自定义 `audit_verify` 钩子亦须严守对课题树的只读义务。
 - `pretest-check --verdict pass` 默认要求至少提供 `--expect-snapshot-digest`、或 `--expect-route-id` + `--expect-split-hash` + `--expect-val-run-ids`、或 `--verdict-token-file`（与实时快照在锁内比对，任何篡改立即拒绝；仅旧兼容测试可使用 `--legacy-unverified`）。
 - 若核查返回 `block`，CLI 以非零退出码 `1` 返回；修复问题并在当前路线补跑受影响验证条目后重新执行 `pretest-check`。任何 `revise` 都会清空旧的 `pretest_check` 记录。
 

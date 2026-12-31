@@ -105,7 +105,10 @@ def main(argv: list[str] | None = None) -> int:
     p_status.add_argument('--study', default=None)
     p_status.add_argument('--project-root', default=None)
 
-    p_snap = sub.add_parser('snapshot', help='严格只读零写入计算当前执行身份快照（不创建锁或临时文件）')
+    p_snap = sub.add_parser(
+        'snapshot',
+        help='对课题树严格只读零写入计算执行身份快照（不创建锁文件、不在课题内建临时文件；启用 split_audit.verify_on_snapshot 时仅在课题外部临时目录运行 ME_PHASE=audit_verify，自定义钩子须对课题树保持只读）',
+    )
     p_snap.add_argument('--root', default=None)
     p_snap.add_argument('--study', default=None)
     p_snap.add_argument('--project-root', default=None)

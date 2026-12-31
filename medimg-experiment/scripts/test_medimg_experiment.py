@@ -2449,7 +2449,7 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
         self.assertIn('missing calibration artifact', r_missing.stdout)
         self.assertEqual(before_missing, _tree_fingerprint(self.project))
 
-        # Direct check of _external_temp_parent OS fallback when ALL TMPDIR/TEMP/TMP point inside study_root
+        # Direct check of _external_temp_candidates OS fallback (no tempfile.gettempdir() call)
         fake_local = self.tmp / 'fake_localappdata'
         (fake_local / 'Temp').mkdir(parents=True)
         with mock.patch.dict(os.environ, {
@@ -2457,11 +2457,156 @@ class TestLockedTestGuardrailsAndSnapshotParity(unittest.TestCase):
             'TEMP': str(self.study_root),
             'TMP': str(self.code),
             'LOCALAPPDATA': str(fake_local),
-        }, clear=False), mock.patch.object(tempfile, 'gettempdir', return_value=str(self.study_root)):
-            picked = Path(study._external_temp_parent(
+        }, clear=False), mock.patch.object(
+            tempfile, 'gettempdir', side_effect=AssertionError('must never call tempfile.gettempdir()'),
+        ):
+            cands = study._external_temp_candidates(
                 self.study_root, read_json(self.study_root / 'config.json'), load_state(self.study_root),
-            )).resolve()
-            self.assertFalse(picked.is_relative_to(self.project.resolve()))
+            )
+            self.assertTrue(cands, 'Expected at least one external temp candidate')
+            for picked in cands:
+                self.assertFalse(picked.resolve().is_relative_to(self.project.resolve()))
+
+    def test_split_audit_verify_on_snapshot_zero_transient_writes_audithook(self):
+        """[T4-R1-B1] Fresh-process sys.addaudithook probe confirms ZERO transient file create/write/remove
+        events and ZERO directory mtime changes inside project_root across both pass and reject snapshot paths,
+        even when TMPDIR points inside code_dir/study_root (with external TMP/TEMP) or ALL three point inside."""
+        ext_tmp = self.tmp / 'ext_audithook_tmp'
+        ext_tmp.mkdir()
+        fake_local = self.tmp / 'fake_localappdata_hook'
+        (fake_local / 'Temp').mkdir(parents=True)
+
+        (self.code / 'audit_split.py').write_text(
+            'import argparse, hashlib, json, os, sys\n'
+            'from pathlib import Path\n'
+            'p = argparse.ArgumentParser()\n'
+            'p.add_argument("--output", required=True)\n'
+            'p.add_argument("--split-file", required=True)\n'
+            'args = p.parse_args()\n'
+            'if os.environ.get("ME_PHASE") == "audit_verify":\n'
+            '    st = json.loads((Path(os.environ["ME_STUDY_ROOT"]) / "state.json").read_text(encoding="utf-8"))\n'
+            '    for info in (st.get("valid_entries") or {}).values():\n'
+            '        for rid in info.get("run_ids") or []:\n'
+            '            cal = Path(os.environ["ME_STUDY_ROOT"]) / "runs" / rid / "calibration.json"\n'
+            '            doc = json.loads(cal.read_text(encoding="utf-8"))\n'
+            '            exp = hashlib.sha256(f"tau_95={doc[\'tau_95\']:.6f}".encode("utf-8")).hexdigest()\n'
+            '            if doc.get("calibration_digest") != exp:\n'
+            '                sys.stderr.write("calibration_digest mismatch\\n")\n'
+            '                raise SystemExit(2)\n'
+            'data = json.loads(Path(args.split_file).read_text(encoding="utf-8"))\n'
+            'Path(args.output).write_text(json.dumps(data) + "\\n", encoding="utf-8")\n',
+            encoding='utf-8',
+        )
+
+        cfg = _make_config(self.project, self.code, self.data, self.plan)
+        cfg['study_id'] = 'transient-zero-write-study'
+        cfg['seeds'] = [0]
+        cfg['data']['split_reference'] = str(self.split_file)
+        cfg['split_audit'] = {
+            'command': ['{python}', 'audit_split.py', '--output', '{output}', '--split-file', str(self.split_file)],
+            'timeout_seconds': 30,
+            'verify_on_snapshot': True,
+        }
+        cfg_path = self.tmp / 'transient-cfg.json'
+        write_json(cfg_path, cfg)
+
+        study.init(self.study_root, cfg_path, authorization='t4-r1-b1 audithook test')
+        study.audit(self.study_root)
+        study.run_entry(self.study_root, 'baseline', 0, phase='formal')
+
+        run_id = load_state(self.study_root)['valid_entries']['baseline']['run_ids'][0]
+        cal_path = self.study_root / 'runs' / run_id / 'calibration.json'
+        tau_ok = 0.42
+        digest_ok = hashlib.sha256(f'tau_95={tau_ok:.6f}'.encode('utf-8')).hexdigest()
+        write_json(cal_path, {'tau_95': tau_ok, 'calibration_digest': digest_ok})
+        (self.study_root / '.control.lock').unlink(missing_ok=True)
+        for pyc_dir in list(self.project.rglob('__pycache__')):
+            shutil.rmtree(pyc_dir, ignore_errors=True)
+
+        # Standalone fresh-process audit-hook runner placed outside project_root
+        probe_driver = self.tmp / 'trace_snapshot_driver.py'
+        probe_driver.write_text(
+            'import json, os, runpy, sys, traceback\n'
+            'from pathlib import Path\n'
+            'controller, study_root, project, trace_path = map(Path, sys.argv[1:5])\n'
+            'proj_res = project.resolve()\n'
+            'events = []\n'
+            'def hook(event, args):\n'
+            '    if event == "open":\n'
+            '        mode, flags = args[1], args[2]\n'
+            '        w_mode = isinstance(mode, str) and any(c in mode for c in ("w", "a", "x", "+"))\n'
+            '        w_flag = isinstance(flags, int) and bool(flags & (os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_RDWR))\n'
+            '        if not (w_mode or w_flag):\n'
+            '            return\n'
+            '    elif event not in {"os.mkdir", "os.remove", "os.rmdir", "os.rename", "os.replace", "os.truncate", "os.utime"}:\n'
+            '        return\n'
+            '    raw_p = args[0]\n'
+            '    if not isinstance(raw_p, (str, os.PathLike)):\n'
+            '        return\n'
+            '    p = Path(raw_p).resolve()\n'
+            '    if p == proj_res or p.is_relative_to(proj_res):\n'
+            '        frames = [f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in traceback.extract_stack(limit=10)[:-1]]\n'
+            '        events.append({"event": event, "path": p.relative_to(proj_res).as_posix(), "frames": frames})\n'
+            'sys.addaudithook(hook)\n'
+            'sys.path.insert(0, str(controller.parent))\n'
+            'sys.argv = [str(controller), "snapshot", "--root", str(study_root)]\n'
+            'try:\n'
+            '    runpy.run_path(str(controller), run_name="__main__")\n'
+            'finally:\n'
+            '    trace_path.write_text(json.dumps(events, indent=2), encoding="utf-8")\n',
+            encoding='utf-8',
+        )
+
+        ctrl = SCRIPTS_DIR / 'controller.py'
+        tracked_dirs = (self.project, self.code, self.study_root)
+
+        def _run_traced(label: str, env_overrides: dict[str, str], expected_rc: int) -> dict:
+            trace_file = self.tmp / f'trace_{label}.json'
+            env = dict(os.environ)
+            env.update(env_overrides)
+            before_mtimes = {d: d.stat().st_mtime_ns for d in tracked_dirs}
+            proc = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(probe_driver),
+                 str(ctrl), str(self.study_root), str(self.project), str(trace_file)],
+                cwd=str(self.project), env=env, capture_output=True, text=True, encoding='utf-8', timeout=60,
+            )
+            self.assertEqual(proc.returncode, expected_rc, f'{label}: {proc.stdout}\n{proc.stderr}')
+            events = json.loads(trace_file.read_text(encoding='utf-8'))
+            self.assertEqual(events, [], f'{label}: detected transient mutating events inside project: {events}')
+            for d in tracked_dirs:
+                self.assertEqual(d.stat().st_mtime_ns, before_mtimes[d],
+                                 f'{label}: directory mtime changed for {d}')
+            return json.loads(proc.stdout)
+
+        # Baseline external control + in-project TMPDIR + all-three-internal fallback (pass path)
+        ctrl_out = _run_traced('pass_external', {
+            'TMPDIR': str(ext_tmp), 'TEMP': str(ext_tmp), 'TMP': str(ext_tmp),
+        }, expected_rc=0)
+        code_out = _run_traced('pass_code_tmpdir', {
+            'TMPDIR': str(self.code), 'TEMP': str(ext_tmp), 'TMP': str(ext_tmp),
+        }, expected_rc=0)
+        study_out = _run_traced('pass_study_tmpdir', {
+            'TMPDIR': str(self.study_root), 'TEMP': str(ext_tmp), 'TMP': str(ext_tmp),
+        }, expected_rc=0)
+        all_in_env = {
+            'TMPDIR': str(self.code), 'TEMP': str(self.study_root), 'TMP': str(self.project),
+        }
+        if os.name == 'nt':
+            all_in_env['LOCALAPPDATA'] = str(fake_local)
+        all_in_out = _run_traced('pass_all_internal_fallback', all_in_env, expected_rc=0)
+
+        for out_doc in (code_out, study_out, all_in_out):
+            self.assertEqual(out_doc['snapshot_digest'], ctrl_out['snapshot_digest'])
+
+        # Reject path (tampered tau_95, unchanged calibration_digest) under both TMPDIR-internal & all-internal
+        write_json(cal_path, {'tau_95': 0.55, 'calibration_digest': digest_ok})
+        rej_study = _run_traced('reject_study_tmpdir', {
+            'TMPDIR': str(self.study_root), 'TEMP': str(ext_tmp), 'TMP': str(ext_tmp),
+        }, expected_rc=1)
+        self.assertIn('calibration_digest mismatch', rej_study.get('message', ''))
+
+        rej_all = _run_traced('reject_all_internal_fallback', all_in_env, expected_rc=1)
+        self.assertIn('calibration_digest mismatch', rej_all.get('message', ''))
 
 
 if __name__ == '__main__':
