@@ -3,3 +3,6 @@ sci-figure-replica/** -text
 
 # Preserve the pinned upstream dependency SHA across Windows checkouts.
 anti-defensive-writing/SKILL.md -text
+
+# Keep offline HTML UI templates in LF so byte-level EOL contract tests pass on Windows checkouts.
+med-ai4s-experiment/assets/*.html text eol=lf
