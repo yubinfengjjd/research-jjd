@@ -36,6 +36,29 @@ def get_palette(name: str, tokens_path: str | Path | None = None) -> dict[str, A
     return palettes[name]
 
 
+def resolve_palette(
+    palette: str | Path | dict[str, Any],
+    tokens_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Resolve a built-in palette name, a custom_palette.json path, or an inline palette dict."""
+    if isinstance(palette, dict):
+        if "palette" in palette and isinstance(palette["palette"], dict):
+            return palette["palette"]
+        return palette
+    p_str = str(palette)
+    p_path = Path(p_str)
+    if p_path.suffix.lower() == ".json" and p_path.exists():
+        with p_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if "palette" in data and isinstance(data["palette"], dict):
+            return data["palette"]
+        if "palettes" in data and isinstance(data["palettes"], dict):
+            first_key = next(iter(data["palettes"]))
+            return data["palettes"][first_key]
+        return data
+    return get_palette(p_str, tokens_path=tokens_path)
+
+
 def normalize_hex(hex_color: str) -> str:
     if not isinstance(hex_color, str):
         raise ValueError(f"Expected hex color string, got {type(hex_color).__name__}")
