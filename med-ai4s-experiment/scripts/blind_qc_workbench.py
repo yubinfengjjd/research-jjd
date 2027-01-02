@@ -105,8 +105,9 @@ def make_workbench_server(
                 elif path == "/api/state":
                     self._send_json(HTTPStatus.OK, build_state_payload(study_root))
                 elif path == "/api/export-rater2":
-                    sample_doc = read_json(study_root / "blind_qc" / "sample.json")
-                    pack = export_rater2_blind_pack(sample_doc)
+                    out_pack = study_root / "blind_qc" / "rater2_blind_pack.json"
+                    study.blind_qc_export_rater2(study_root, out_pack)
+                    pack = read_json(out_pack)
                     self._send_json(HTTPStatus.OK, pack)
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Not found: {path}"})
@@ -133,12 +134,10 @@ def make_workbench_server(
                     )
                     self._send_json(HTTPStatus.OK, res)
                 elif path == "/api/finalize":
-                    allow_partial = bool(body.get("allow_partial", False))
                     iters = int(body.get("bootstrap_iters", bootstrap_iters))
                     res = study.blind_qc_finalize(
                         study_root,
                         bootstrap_iters=iters,
-                        allow_partial=allow_partial,
                     )
                     self._send_json(HTTPStatus.OK, res)
                 else:

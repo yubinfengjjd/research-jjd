@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--root", required=True)
     p_init.add_argument("--config", required=True)
     p_init.add_argument("--authorization", default="")
+    p_init.add_argument("--hub-root", default=None, help="Optional MedData_Database hub root containing REGISTRY.json")
 
     p_prov = sub.add_parser("verify-provenance", help="Verify 3-tier provenance, registry IDs, and Exact Span grounding (ACC-04)")
     p_prov.add_argument("--root", required=True)
@@ -91,11 +92,13 @@ def main(argv: list[str] | None = None) -> int:
     p_bimp2.add_argument("--rater2-json", required=True)
     p_bimp2.add_argument("--reviewer", default="Rater2")
 
-    p_bfin = sub.add_parser("blind-qc-finalize", help="Compute Wilson/Bootstrap/Jeffreys CI and D011 agreement metrics (ACC-05)")
+    p_bstat = sub.add_parser("blind-qc-status", help="Read-only blind QC progress preview (zero writes)")
+    p_bstat.add_argument("--root", required=True)
+
+    p_bfin = sub.add_parser("blind-qc-finalize", help="Compute Wilson/>=10,000-Bootstrap/Jeffreys CI, D011 agreement, and clean release table (ACC-05)")
     p_bfin.add_argument("--root", required=True)
     p_bfin.add_argument("--bootstrap-iters", type=int, default=10000)
     p_bfin.add_argument("--bootstrap-seed", type=int, default=20270102)
-    p_bfin.add_argument("--allow-partial", action="store_true")
 
     p_exp = sub.add_parser("export", help="Export isolated validation-only E1.5 brief (zero test access)")
     p_exp.add_argument("--root", required=True)
@@ -133,9 +136,9 @@ def main(argv: list[str] | None = None) -> int:
     p_fin = sub.add_parser("finalize", help="Finalize study after blind-test completes and write report.json/report.md")
     p_fin.add_argument("--root", required=True)
 
-    p_pkg = sub.add_parser("package-release", help="Package manual Zenodo/portal zip with SHA-256 manifest & zero-token scan (D012)")
+    p_pkg = sub.add_parser("package-release", help="Package manual Zenodo/portal zip after tombstone exclusion, portal verify & structured credential gate (ACC-03/08, D012)")
     p_pkg.add_argument("--root", required=True)
-    p_pkg.add_argument("--frozen-lane1", required=True)
+    p_pkg.add_argument("--frozen-lane1", default=None, help="Path to clean tombstone-stripped Lane-1 table (defaults to canonical/clean_release_records.jsonl)")
     p_pkg.add_argument("--out-dir", required=True)
     p_pkg.add_argument("--portal-dir", default=None)
     p_pkg.add_argument("--zenodo-doi", default="[ZENODO_DOI_PENDING]")
@@ -144,7 +147,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         root = safe_path(args.root)
         if args.action == "init":
-            res = study.init_study(root, Path(args.config), args.authorization)
+            res = study.init_study(
+                root,
+                Path(args.config),
+                args.authorization,
+                hub_root=Path(args.hub_root) if args.hub_root else None,
+            )
         elif args.action == "verify-provenance":
             res = study.verify_provenance(
                 root,
@@ -191,12 +199,13 @@ def main(argv: list[str] | None = None) -> int:
             res = study.blind_qc_export_rater2(root, Path(args.out))
         elif args.action == "blind-qc-import-rater2":
             res = study.blind_qc_import_rater2(root, Path(args.rater2_json), reviewer_default=args.reviewer)
+        elif args.action == "blind-qc-status":
+            res = study.blind_qc_status(root)
         elif args.action == "blind-qc-finalize":
             res = study.blind_qc_finalize(
                 root,
                 bootstrap_iters=args.bootstrap_iters,
                 bootstrap_seed=args.bootstrap_seed,
-                allow_partial=bool(args.allow_partial),
             )
         elif args.action == "export":
             res = study.export_e15_brief(root, Path(args.e15_brief))
@@ -238,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "package-release":
             res = study.package_release(
                 root,
-                frozen_lane1_path=Path(args.frozen_lane1),
+                frozen_lane1_path=Path(args.frozen_lane1) if args.frozen_lane1 else None,
                 out_dir=Path(args.out_dir),
                 portal_dir=Path(args.portal_dir) if args.portal_dir else None,
                 zenodo_doi=args.zenodo_doi,

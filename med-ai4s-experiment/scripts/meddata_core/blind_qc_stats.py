@@ -227,10 +227,12 @@ def export_rater2_blind_pack(sample_doc: dict[str, Any]) -> dict[str, Any]:
             "exact_span": item.get("exact_span", ""),
             "source_file": item.get("source_file", ""),
         })
+    bundle_sha = digest_json(blind_items)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "pack_type": "independent_rater2_blind_pack",
         "exported_at_utc": timestamp(),
+        "export_bundle_sha256": bundle_sha,
         "rater1_answers_stripped": True,
         "target_n": len(blind_items),
         "allowed_verdicts": list(VERDICT_CHOICES),
@@ -287,7 +289,7 @@ def compute_blind_qc_report(
         if verdict == sys_init:
             human_vs_sys_matches += 1
 
-        # Independent Rater-2 verdict (from imported Rater-2 pack or explicit secondary_verdict)
+        # Independent Rater-2 verdict ONLY from verified blind-qc-import-rater2 receipt (NEVER from Rater-1 submit!)
         r2_entry = r2_ext.get(sid)
         r2_verdict = None
         r2_reviewer = None
@@ -296,9 +298,6 @@ def compute_blind_qc_report(
             r2_verdict = r2_entry["verdict"]
             r2_reviewer = str(r2_entry.get("reviewer", "Rater2"))
             r2_note = str(r2_entry.get("note", ""))
-        elif v.get("secondary_verdict") in VERDICT_CHOICES:
-            r2_verdict = v["secondary_verdict"]
-            r2_reviewer = str(v.get("secondary_reviewer", "Rater2"))
 
         if r2_verdict is not None:
             dual_a.append(verdict)

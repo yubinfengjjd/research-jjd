@@ -1485,7 +1485,7 @@
           const response = await fetchJson(API.finalize, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ bootstrap_iters: 10000, allow_partial: false })
+            body: JSON.stringify({ bootstrap_iters: 10000 })
           });
           await refreshState(false);
           if (response.report) {
