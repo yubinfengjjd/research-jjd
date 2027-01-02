@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "design_system": "medfig-medai4s",
   "calibrated_from": [
     "Nature 2024 PMC11655358 Fig. 1b-c (MSK-CHORD)",
@@ -26,18 +26,21 @@
     "scale_reference_width_in": 7.2
   },
   "strokes": {
-    "axis_line_pt": 0.55,
+    "tier_primary_pt": 1.10,
+    "tier_secondary_pt": 0.50,
+    "tier_hairline_pt": 0.35,
+    "axis_line_pt": 0.50,
     "tick_line_pt": 0.50,
     "tick_length_pt": 2.4,
     "grid_major_pt": 0.35,
-    "reference_dashed_pt": 0.55,
+    "reference_dashed_pt": 0.50,
     "curve_primary_pt": 1.10,
     "curve_secondary_pt": 0.75,
-    "tile_border_pt": 0.40,
+    "tile_border_pt": 0.35,
     "frame_box_pt": 0.50
   },
-  "banned_colors": {
-    "exact_hex": [
+  "color_gates": {
+    "exact_banned_hex": [
       "#FF0000",
       "#00FF00",
       "#0000FF",
@@ -53,7 +56,9 @@
     ],
     "max_neon_hsv_saturation": 0.90,
     "max_neon_hsv_value": 0.92,
-    "note": "Reject harsh pure neon primaries and default rainbow/garish red-green clashes; enforce muted editorial palettes."
+    "min_categorical_delta_e00": 12.0,
+    "forbid_categorical_pure_red_green_pair": true,
+    "note": "Enforce muted editorial saturation, perceptual separability (CIEDE2000 >= 12), WCAG auto-contrast text, and directional-only red/green semantics."
   },
   "palettes": {
     "nature_clinical_slate": {
@@ -64,9 +69,7 @@
         "#D98A6C",
         "#8F8AC4",
         "#D8A45B",
-        "#7F93A4",
-        "#B97A95",
-        "#5E8C6A"
+        "#5D6F80"
       ],
       "pastel": [
         "#A7C7DF",
@@ -74,9 +77,7 @@
         "#EBC3B4",
         "#C7C4E3",
         "#ECD1A8",
-        "#BDC8D2",
-        "#DCB9C8",
-        "#ABC6B2"
+        "#B8C4CF"
       ],
       "sequential": [
         "#F3F7FB",
@@ -115,9 +116,7 @@
         "#4D7EA8",
         "#9B6BA4",
         "#DDA955",
-        "#C46D63",
-        "#7399C6",
-        "#7D9B76"
+        "#A85852"
       ],
       "pastel": [
         "#98D1C9",
@@ -125,9 +124,7 @@
         "#A3BFD8",
         "#CEB3D4",
         "#EED3A3",
-        "#E2B1AB",
-        "#B8CBE2",
-        "#B9CCB4"
+        "#DDAEA9"
       ],
       "sequential": [
         "#F4F8F7",
@@ -162,23 +159,19 @@
       "label": "Cell Morandi Plum (CT-CLIP / LuCaS+ / Actionability)",
       "discrete": [
         "#7D4E7B",
-        "#529B96",
+        "#4B9691",
         "#CF7967",
-        "#6A82B5",
-        "#C99F57",
-        "#8D8494",
-        "#B36B88",
-        "#5E8B9E"
+        "#5D78AE",
+        "#C9A052",
+        "#6E6775"
       ],
       "pastel": [
         "#C3A6C2",
         "#A6D1CE",
         "#E9BBB1",
-        "#B4C1DD",
+        "#B0C0DF",
         "#E5CFA7",
-        "#C5C0C9",
-        "#DAB3C3",
-        "#ADC6D0"
+        "#BCB7C2"
       ],
       "sequential": [
         "#FAF5F8",
@@ -217,9 +210,7 @@
         "#4B8C75",
         "#7B6AA6",
         "#C89D46",
-        "#6D7C8B",
-        "#A86375",
-        "#4E86A8"
+        "#5C6C7B"
       ],
       "pastel": [
         "#94B2CE",
@@ -227,9 +218,7 @@
         "#A2C8BA",
         "#BCB2D4",
         "#E4CE9F",
-        "#B5BFC8",
-        "#D5AEBA",
-        "#A3C3D6"
+        "#B1BCC6"
       ],
       "sequential": [
         "#F3F6FA",
@@ -258,6 +247,100 @@
         "rule": "#C9D0D8",
         "muted_ink": "#56616D",
         "ink": "#171C22"
+      }
+    },
+    "natbiotech_botanical_mist": {
+      "label": "Nature Biotechnology Botanical Mist (DreaMS 2026 / OrgClock 2026)",
+      "discrete": [
+        "#3E8E87",
+        "#5479B5",
+        "#D67D8D",
+        "#9A7EB8",
+        "#CFA158",
+        "#5F776F"
+      ],
+      "pastel": [
+        "#9FD1CC",
+        "#AEC2E0",
+        "#ECC0C8",
+        "#CEC0DF",
+        "#EBD2A9",
+        "#B3C3BD"
+      ],
+      "sequential": [
+        "#F2F8F7",
+        "#C3E2DF",
+        "#79BFB9",
+        "#3E8E87",
+        "#1E5550"
+      ],
+      "diverging": [
+        "#3D6DA8",
+        "#A3C0E0",
+        "#F8F9FA",
+        "#E8A8B4",
+        "#B84F64"
+      ],
+      "semantic": {
+        "highlight": "#3E8E87",
+        "alert": "#C05B6E",
+        "positive": "#3E8E87",
+        "baseline": "#879490",
+        "gap_fill": "#E9EEED",
+        "window_fill": "#F1F5F4",
+        "trough": "#F4F7F6",
+        "warm_trough": "#F7F5F2",
+        "grid": "#E6ECEA",
+        "rule": "#C9D4D1",
+        "muted_ink": "#566561",
+        "ink": "#19201E"
+      }
+    },
+    "natcancer_terracotta_cobalt": {
+      "label": "Nature Cancer Terracotta-Cobalt (LuCaS+ 2026 / CT-CLIP 2026)",
+      "discrete": [
+        "#3E5B99",
+        "#3B9994",
+        "#C96F57",
+        "#A6597A",
+        "#D19C4A",
+        "#687584"
+      ],
+      "pastel": [
+        "#A1B2D6",
+        "#9ED2CF",
+        "#E7B8AB",
+        "#D6AEC0",
+        "#EAD0A4",
+        "#B8C0C9"
+      ],
+      "sequential": [
+        "#F4F6FB",
+        "#C5D2EA",
+        "#7E98CA",
+        "#3E5B99",
+        "#20335D"
+      ],
+      "diverging": [
+        "#2D7F7B",
+        "#99CBC8",
+        "#F8F8F9",
+        "#E3A494",
+        "#B54B35"
+      ],
+      "semantic": {
+        "highlight": "#3E5B99",
+        "alert": "#BC5842",
+        "positive": "#3B9994",
+        "baseline": "#8A929C",
+        "gap_fill": "#EAEDF1",
+        "window_fill": "#F2F3F7",
+        "trough": "#F5F6F8",
+        "warm_trough": "#F8F5F3",
+        "grid": "#E6E8EC",
+        "rule": "#CBD0D8",
+        "muted_ink": "#5A626D",
+        "ink": "#1A1D24"
       }
     }
   }
