@@ -328,6 +328,7 @@ def plot_coaxial_bar_beeswarm_window(
                 fontsize=float(ty["cell_label_pt"]) * sc,
                 fontweight="bold",
                 color=sem["alert"],
+                bbox={"boxstyle": "round,pad=0.22", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.92},
                 zorder=5,
             )
 
