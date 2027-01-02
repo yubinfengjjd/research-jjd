@@ -1,0 +1,24 @@
+{
+  "study_id": "medai4s_example_study",
+  "track": "D",
+  "primary_metric": "auroc",
+  "higher_is_better": true,
+  "allow_paid_external_api": false,
+  "model_provider": "local_open_weights",
+  "data_sources": [
+    {
+      "source_id": "PMC_OA_CLINICAL_EVIDENCE",
+      "spdx_lane": "lane1_open_commercial",
+      "spdx_license": "CC-BY-4.0",
+      "dua_required": false,
+      "registration_required": false
+    }
+  ],
+  "blind_qc": {
+    "min_samples": 80,
+    "target_samples": 80,
+    "stratum_key": "evidence_tier",
+    "bootstrap_iters": 10000
+  },
+  "tracked_code_files": []
+}

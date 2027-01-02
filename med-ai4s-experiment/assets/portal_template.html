@@ -1,0 +1,1160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light" />
+  <title>__STUDY_TITLE__</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --ink: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --line: #cbd5e1;
+      --line-soft: #e2e8f0;
+      --indigo: #4338ca;
+      --indigo-strong: #3730a3;
+      --indigo-soft: #e0e7ff;
+      --green: #15803d;
+      --green-soft: #dcfce7;
+      --red: #b91c1c;
+      --red-soft: #fee2e2;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --shadow: 0 16px 42px rgba(15, 23, 42, 0.08);
+      --radius: 18px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      min-height: 100%;
+      background: var(--bg);
+    }
+
+    body {
+      min-height: 100%;
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 0% 0%, rgba(224, 231, 255, 0.88), transparent 32rem),
+        linear-gradient(180deg, #ffffff 0%, var(--bg) 24rem);
+      font-size: 15px;
+      line-height: 1.5;
+    }
+
+    body.modal-open {
+      overflow: hidden;
+    }
+
+    button,
+    input,
+    select {
+      font: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    tr[tabindex]:focus-visible {
+      outline: 3px solid rgba(67, 56, 202, 0.28);
+      outline-offset: 2px;
+    }
+
+    .page-shell {
+      width: min(1500px, 100%);
+      margin: 0 auto;
+      padding: 26px;
+    }
+
+    .hero {
+      padding: clamp(24px, 4vw, 44px);
+      border: 1px solid var(--line-soft);
+      border-radius: 26px;
+      background: rgba(255, 255, 255, 0.93);
+      box-shadow: var(--shadow);
+    }
+
+    .eyebrow {
+      margin-bottom: 9px;
+      color: var(--indigo);
+      font-size: 0.76rem;
+      font-weight: 900;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    h1,
+    h2,
+    h3,
+    p {
+      margin-top: 0;
+    }
+
+    h1 {
+      max-width: 1050px;
+      margin-bottom: 12px;
+      font-size: clamp(1.8rem, 3.5vw, 3.2rem);
+      line-height: 1.04;
+      letter-spacing: -0.045em;
+    }
+
+    h2 {
+      margin-bottom: 0;
+      font-size: 1.06rem;
+      letter-spacing: -0.015em;
+    }
+
+    h3 {
+      margin-bottom: 8px;
+      font-size: 0.92rem;
+    }
+
+    .hero-copy {
+      max-width: 900px;
+      margin-bottom: 18px;
+      color: var(--muted);
+      font-size: 1rem;
+    }
+
+    .hero-badges,
+    .banner-grid,
+    .control-row,
+    .pagination,
+    .modal-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 29px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 850;
+      white-space: nowrap;
+    }
+
+    .badge.study {
+      border: 1px solid #a5b4fc;
+      background: var(--indigo-soft);
+      color: var(--indigo-strong);
+    }
+
+    .badge.lane {
+      border: 1px solid #86efac;
+      background: var(--green-soft);
+      color: #166534;
+    }
+
+    .badge.pass {
+      border: 1px solid #86efac;
+      background: var(--green-soft);
+      color: #166534;
+    }
+
+    .badge.fail {
+      border: 1px solid #fca5a5;
+      background: var(--red-soft);
+      color: #991b1b;
+    }
+
+    .badge.pending {
+      border: 1px solid #fbbf24;
+      background: var(--amber-soft);
+      color: #92400e;
+    }
+
+    .provenance-banner,
+    .controls-card,
+    .table-card {
+      margin-top: 18px;
+      border: 1px solid var(--line-soft);
+      border-radius: var(--radius);
+      background: rgba(255, 255, 255, 0.94);
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.055);
+    }
+
+    .provenance-banner {
+      padding: 18px;
+    }
+
+    .section-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .banner-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(180px, 1fr));
+      align-items: stretch;
+    }
+
+    .provenance-item {
+      min-width: 0;
+      padding: 11px;
+      border: 1px solid var(--line-soft);
+      border-radius: 12px;
+      background: var(--surface-soft);
+    }
+
+    .provenance-label {
+      margin-bottom: 4px;
+      color: var(--subtle);
+      font-size: 0.7rem;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .provenance-value {
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.83rem;
+      font-weight: 760;
+      overflow-wrap: anywhere;
+    }
+
+    .sha-line {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .sha-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .copy-button,
+    .button,
+    .page-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 38px;
+      padding: 7px 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #ffffff;
+      color: var(--ink);
+      font-weight: 800;
+      transition: transform 120ms ease, border-color 120ms ease, background 120ms ease;
+    }
+
+    .copy-button {
+      min-height: 28px;
+      padding: 3px 8px;
+      font-size: 0.74rem;
+    }
+
+    .copy-button:hover,
+    .button:hover,
+    .page-button:hover {
+      transform: translateY(-1px);
+      border-color: #94a3b8;
+      background: var(--surface-soft);
+    }
+
+    .button.primary {
+      border-color: var(--indigo);
+      background: var(--indigo);
+      color: #ffffff;
+    }
+
+    .button.primary:hover {
+      border-color: var(--indigo-strong);
+      background: var(--indigo-strong);
+    }
+
+    .button[disabled],
+    .page-button[disabled] {
+      cursor: not-allowed;
+      opacity: 0.5;
+      transform: none;
+    }
+
+    .controls-card {
+      padding: 16px;
+    }
+
+    .control-row {
+      align-items: end;
+    }
+
+    .control-field {
+      display: grid;
+      flex: 1 1 180px;
+      gap: 6px;
+      min-width: 160px;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 800;
+    }
+
+    .control-field.search-field {
+      flex: 2 1 340px;
+    }
+
+    input[type="search"],
+    select {
+      width: 100%;
+      min-height: 40px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #ffffff;
+      color: var(--ink);
+    }
+
+    .table-card {
+      overflow: hidden;
+    }
+
+    .table-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      padding: 15px 16px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .result-count {
+      color: var(--muted);
+      font-size: 0.87rem;
+      font-weight: 750;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.83rem;
+    }
+
+    th,
+    td {
+      padding: 10px 11px;
+      border-bottom: 1px solid var(--line-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: var(--surface-soft);
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-weight: 900;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    tbody tr {
+      background: #ffffff;
+    }
+
+    tbody tr:hover {
+      background: #eef2ff;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .sort-button {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-weight: inherit;
+      letter-spacing: inherit;
+      text-align: left;
+      text-transform: inherit;
+    }
+
+    .sort-indicator {
+      min-width: 1em;
+      color: var(--indigo);
+      font-weight: 950;
+    }
+
+    .cell-text {
+      display: block;
+      max-width: 360px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pagination {
+      justify-content: space-between;
+      padding: 13px 16px;
+    }
+
+    .page-status {
+      color: var(--muted);
+      font-size: 0.86rem;
+      font-weight: 800;
+    }
+
+    .empty-state,
+    .loading-state,
+    .error-state {
+      padding: 34px;
+      color: var(--subtle);
+      text-align: center;
+    }
+
+    .error-state {
+      margin-top: 18px;
+      border: 1px solid #fca5a5;
+      border-radius: var(--radius);
+      background: var(--red-soft);
+      color: #991b1b;
+      text-align: left;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: grid;
+      place-items: center;
+      padding: 22px;
+      background: rgba(15, 23, 42, 0.56);
+    }
+
+    .modal-backdrop[hidden] {
+      display: none;
+    }
+
+    .modal-panel {
+      width: min(920px, 100%);
+      max-height: min(820px, calc(100vh - 44px));
+      overflow: auto;
+      border: 1px solid var(--line-soft);
+      border-radius: 20px;
+      background: #ffffff;
+      box-shadow: 0 28px 90px rgba(15, 23, 42, 0.28);
+    }
+
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      gap: 14px;
+      align-items: center;
+      padding: 18px 20px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .modal-body {
+      display: grid;
+      gap: 18px;
+      padding: 20px;
+    }
+
+    .close-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 36px;
+      height: 36px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #ffffff;
+      color: var(--ink);
+      font-size: 1.3rem;
+      line-height: 1;
+    }
+
+    .id-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .id-card {
+      min-width: 0;
+      padding: 10px;
+      border-radius: 11px;
+      background: var(--surface-soft);
+    }
+
+    .id-label {
+      margin-bottom: 4px;
+      color: var(--subtle);
+      font-size: 0.69rem;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .id-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.79rem;
+      font-weight: 800;
+      overflow-wrap: anywhere;
+    }
+
+    .exact-span-box {
+      max-height: 280px;
+      overflow: auto;
+      margin: 0;
+      padding: 15px;
+      border: 1px solid #fde68a;
+      border-radius: 12px;
+      background: #fffbeb;
+      color: #422006;
+      font-family: ui-serif, Georgia, Cambria, "Times New Roman", serif;
+      font-size: 0.98rem;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .modal-actions {
+      justify-content: flex-end;
+      padding: 0 20px 20px;
+    }
+
+    .muted-note {
+      color: var(--subtle);
+      font-size: 0.78rem;
+    }
+
+    @media (max-width: 980px) {
+      .banner-grid,
+      .id-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 620px) {
+      .page-shell {
+        padding: 12px;
+      }
+
+      .banner-grid,
+      .id-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .cell-text {
+        max-width: 220px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="portal-app" class="page-shell" data-study-id="__STUDY_ID__">
+    <header class="hero">
+      <div class="eyebrow">Track-P zero-drift publication companion</div>
+      <h1 id="portal-title">__STUDY_TITLE__</h1>
+      <p class="hero-copy">A pure static, offline-capable, searchable portal for verified Lane-1 medical evidence rows. All data are loaded from same-directory JSON artifacts; no CDN, external font, build step, credential, or network service is required.</p>
+      <div class="hero-badges">
+        <span id="study-id-badge" class="badge study">Study __STUDY_ID__</span>
+        <span id="lane-badge" class="badge lane">lane1_open_commercial</span>
+      </div>
+    </header>
+
+    <section class="provenance-banner" aria-label="Provenance and zero-drift verification banner">
+      <div class="section-header">
+        <h2>Provenance &amp; Zero-Drift Verification Banner</h2>
+        <span id="parity-badge" class="badge pending">Parity check pending</span>
+      </div>
+      <div class="banner-grid">
+        <div class="provenance-item">
+          <div class="provenance-label">study_id</div>
+          <div id="prov-study-id" class="provenance-value">—</div>
+        </div>
+        <div class="provenance-item">
+          <div class="provenance-label">spdx_lane</div>
+          <div id="prov-spdx-lane" class="provenance-value">lane1_open_commercial</div>
+        </div>
+        <div class="provenance-item">
+          <div class="provenance-label">zenodo_doi</div>
+          <div id="prov-zenodo-doi" class="provenance-value">—</div>
+        </div>
+        <div class="provenance-item">
+          <div class="provenance-label">row_count</div>
+          <div id="prov-row-count" class="provenance-value">—</div>
+        </div>
+        <div class="provenance-item">
+          <div class="provenance-label">canonical_rows_sha256</div>
+          <div class="sha-line provenance-value">
+            <span id="prov-sha" class="sha-text">—</span>
+            <button id="copy-sha-btn" class="copy-button" type="button">Copy</button>
+          </div>
+        </div>
+        <div class="provenance-item">
+          <div class="provenance-label">frozen_source_file</div>
+          <div id="prov-frozen-source" class="provenance-value">—</div>
+        </div>
+        <div class="provenance-item">
+          <div class="provenance-label">portal_data_sha256</div>
+          <div id="prov-portal-sha" class="provenance-value sha-text">—</div>
+        </div>
+        <div class="provenance-item">
+          <div class="provenance-label">generated_at_utc</div>
+          <div id="prov-generated" class="provenance-value">—</div>
+        </div>
+      </div>
+      <p id="parity-detail" class="muted-note">Loading portal_data.json and portal_manifest.json…</p>
+    </section>
+
+    <section class="controls-card" aria-label="Search and filter controls">
+      <div class="control-row">
+        <label class="control-field search-field" for="search-input">
+          Search visible columns
+          <input id="search-input" type="search" placeholder="Instant full-text search across visible columns" autocomplete="off" />
+        </label>
+        <label id="filter-evidence-tier-wrap" class="control-field" for="filter-evidence_tier" hidden>
+          evidence_tier
+          <select id="filter-evidence_tier"></select>
+        </label>
+        <label id="filter-source-dataset-wrap" class="control-field" for="filter-source_dataset" hidden>
+          source_dataset
+          <select id="filter-source_dataset"></select>
+        </label>
+        <label id="filter-spdx-license-wrap" class="control-field" for="filter-spdx_license" hidden>
+          spdx_license
+          <select id="filter-spdx_license"></select>
+        </label>
+        <label class="control-field" for="page-size-select">
+          Rows per page
+          <select id="page-size-select">
+            <option value="25" selected>25</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </label>
+        <button id="export-csv-btn" class="button primary" type="button">Export Filtered CSV</button>
+      </div>
+    </section>
+
+    <section class="table-card" aria-label="Evidence rows">
+      <div class="table-toolbar">
+        <h2>Verified Evidence Rows</h2>
+        <span id="result-count" class="result-count">Loading rows…</span>
+      </div>
+      <div class="table-wrap">
+        <table id="evidence-table">
+          <thead id="table-head"></thead>
+          <tbody id="table-body"></tbody>
+        </table>
+        <div id="empty-state" class="empty-state" hidden>No rows match the current search and filters.</div>
+      </div>
+      <div class="pagination" aria-label="Pagination controls">
+        <button id="prev-page-btn" class="page-button" type="button">Prev</button>
+        <span id="page-status" class="page-status">Page 1 of 1</span>
+        <button id="next-page-btn" class="page-button" type="button">Next</button>
+      </div>
+    </section>
+
+    <div id="load-error" class="error-state" role="alert" hidden></div>
+  </div>
+
+  <div id="row-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title" hidden>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <div class="eyebrow">Row detail</div>
+          <h2 id="modal-title">Evidence row</h2>
+        </div>
+        <button id="modal-close-btn" class="close-button" type="button" aria-label="Close row detail">×</button>
+      </div>
+      <div class="modal-body">
+        <section>
+          <h3>3-Tier Provenance IDs</h3>
+          <div class="id-grid">
+            <div class="id-card"><div class="id-label">curated_record_id</div><div id="detail-curated-record-id" class="id-value">—</div></div>
+            <div class="id-card"><div class="id-label">evidence_entry_id</div><div id="detail-evidence-entry-id" class="id-value">—</div></div>
+            <div class="id-card"><div class="id-label">canonical_entity_id</div><div id="detail-canonical-entity-id" class="id-value">—</div></div>
+            <div class="id-card"><div class="id-label">registry_id</div><div id="detail-registry-id" class="id-value">—</div></div>
+          </div>
+        </section>
+        <section>
+          <h3>Full exact_span</h3>
+          <pre id="detail-exact-span" class="exact-span-box">—</pre>
+        </section>
+        <section>
+          <h3>All row fields</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>column</th><th>value</th></tr></thead>
+              <tbody id="detail-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+      <div class="modal-actions">
+        <button id="modal-done-btn" class="button" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const FILES = Object.freeze({ data: 'portal_data.json', manifest: 'portal_manifest.json' });
+      window.PORTAL_FILES = FILES;
+
+      const FILTER_COLUMNS = Object.freeze([
+        ['evidence_tier', 'filter-evidence_tier', 'filter-evidence-tier-wrap'],
+        ['source_dataset', 'filter-source_dataset', 'filter-source-dataset-wrap'],
+        ['spdx_license', 'filter-spdx_license', 'filter-spdx-license-wrap']
+      ]);
+
+      const app = {
+        data: null,
+        manifest: null,
+        columns: [],
+        rows: [],
+        filteredRows: [],
+        search: '',
+        filters: {},
+        sortKey: null,
+        sortDirection: 1,
+        page: 1,
+        pageSize: 25
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) {
+          node.className = className;
+        }
+        if (text !== undefined && text !== null) {
+          node.textContent = String(text);
+        }
+        return node;
+      }
+
+      function clear(node) {
+        node.replaceChildren();
+      }
+
+      function safeText(value) {
+        if (value === undefined || value === null) {
+          return '';
+        }
+        if (typeof value === 'object') {
+          try {
+            return JSON.stringify(value);
+          } catch (error) {
+            return String(value);
+          }
+        }
+        return String(value);
+      }
+
+      function textOrDash(value) {
+        const text = safeText(value);
+        return text === '' ? '—' : text;
+      }
+
+      async function fetchJson(path) {
+        const response = await fetch(path, { cache: 'no-store' });
+        if (!response.ok) {
+          throw new Error(`${path}: HTTP ${response.status}`);
+        }
+        return response.json();
+      }
+
+      function truncateMiddle(text, head = 18, tail = 10) {
+        const value = safeText(text);
+        if (value.length <= head + tail + 1) {
+          return value || '—';
+        }
+        return `${value.slice(0, head)}…${value.slice(-tail)}`;
+      }
+
+      function setText(id, value) {
+        $(id).textContent = textOrDash(value);
+      }
+
+      async function copyText(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          return;
+        }
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        area.remove();
+        if (!ok) {
+          throw new Error('Clipboard copy is unavailable in this browser context');
+        }
+      }
+
+      function populateProvenance() {
+        const data = app.data || {};
+        const manifest = app.manifest || {};
+        const studyId = data.study_id || manifest.study_id || $('portal-app').dataset.studyId;
+        const doi = data.zenodo_doi || manifest.zenodo_doi || '[ZENODO_DOI_PENDING]';
+        const canonicalSha = data.canonical_rows_sha256 || manifest.canonical_rows_sha256 || '';
+
+        document.title = data.title || document.title;
+        $('portal-title').textContent = data.title || $('portal-title').textContent;
+        $('study-id-badge').textContent = `Study ${studyId}`;
+        $('lane-badge').textContent = manifest.spdx_lane || data.spdx_lane || 'lane1_open_commercial';
+        setText('prov-study-id', studyId);
+        setText('prov-spdx-lane', manifest.spdx_lane || data.spdx_lane || 'lane1_open_commercial');
+        setText('prov-row-count', data.row_count);
+        setText('prov-frozen-source', manifest.frozen_source_file);
+        setText('prov-generated', manifest.generated_at_utc);
+        setText('prov-portal-sha', truncateMiddle(manifest.portal_data_sha256 || '', 16, 8));
+
+        const shaNode = $('prov-sha');
+        shaNode.textContent = truncateMiddle(canonicalSha, 18, 10);
+        shaNode.title = canonicalSha;
+        $('copy-sha-btn').disabled = !canonicalSha;
+        $('copy-sha-btn').addEventListener('click', async () => {
+          try {
+            await copyText(canonicalSha);
+            $('parity-detail').textContent = 'Full canonical_rows_sha256 copied to clipboard.';
+          } catch (error) {
+            $('parity-detail').textContent = `Copy failed: ${error.message}`;
+          }
+        });
+
+        const doiNode = $('prov-zenodo-doi');
+        if (doi === '[ZENODO_DOI_PENDING]') {
+          doiNode.textContent = 'Zenodo DOI pending ([ZENODO_DOI_PENDING])';
+        } else {
+          doiNode.textContent = doi;
+        }
+
+        renderParity();
+      }
+
+      function renderParity() {
+        const data = app.data || {};
+        const manifest = app.manifest || {};
+        const rowsLength = Array.isArray(data.rows) ? data.rows.length : -1;
+        const dataCount = Number(data.row_count);
+        const manifestCount = Number(manifest.row_count);
+        const rowCountMatch = dataCount === rowsLength && rowsLength === manifestCount;
+        const shaMatch = Boolean(data.canonical_rows_sha256) && data.canonical_rows_sha256 === manifest.canonical_rows_sha256;
+        const pass = rowCountMatch && shaMatch;
+        const badge = $('parity-badge');
+        badge.className = `badge ${pass ? 'pass' : 'fail'}`;
+        badge.textContent = pass ? 'PARITY PASS — zero drift' : 'PARITY FAIL — investigate before release';
+        $('parity-detail').textContent = pass
+          ? `Verified client-side parity: portal_data.row_count (${dataCount}) = rows.length (${rowsLength}) = portal_manifest.row_count (${manifestCount}); canonical_rows_sha256 values match.`
+          : `Parity mismatch: portal_data.row_count=${dataCount}, rows.length=${rowsLength}, portal_manifest.row_count=${manifestCount}, sha_match=${shaMatch}.`;
+      }
+
+      function deriveColumns() {
+        if (Array.isArray(app.data.columns) && app.data.columns.length) {
+          app.columns = app.data.columns.map((col) => String(col));
+          return;
+        }
+        const seen = new Set();
+        app.rows.forEach((row) => {
+          Object.keys(row).forEach((key) => seen.add(key));
+        });
+        app.columns = Array.from(seen).sort();
+      }
+
+      function populateFilters() {
+        FILTER_COLUMNS.forEach(([column, selectId, wrapId]) => {
+          const wrap = $(wrapId);
+          const select = $(selectId);
+          if (!app.columns.includes(column)) {
+            wrap.hidden = true;
+            return;
+          }
+          wrap.hidden = false;
+          clear(select);
+          const all = document.createElement('option');
+          all.value = '';
+          all.textContent = `All ${column}`;
+          select.appendChild(all);
+          const values = Array.from(new Set(app.rows.map((row) => safeText(row[column])).filter((value) => value !== ''))).sort((a, b) => a.localeCompare(b));
+          values.forEach((value) => {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = value;
+            select.appendChild(option);
+          });
+          select.addEventListener('change', () => {
+            app.filters[column] = select.value;
+            app.page = 1;
+            applyFiltersAndRender();
+          });
+        });
+      }
+
+      function compareValues(a, b) {
+        const aText = safeText(a);
+        const bText = safeText(b);
+        const aNum = Number(aText);
+        const bNum = Number(bText);
+        if (aText !== '' && bText !== '' && Number.isFinite(aNum) && Number.isFinite(bNum)) {
+          return aNum - bNum;
+        }
+        return aText.localeCompare(bText, undefined, { numeric: true, sensitivity: 'base' });
+      }
+
+      function applyFiltersAndRender() {
+        const query = app.search.trim().toLowerCase();
+        let rows = app.rows.filter((row) => {
+          if (query) {
+            const hit = app.columns.some((column) => safeText(row[column]).toLowerCase().includes(query));
+            if (!hit) {
+              return false;
+            }
+          }
+          return FILTER_COLUMNS.every(([column]) => {
+            const wanted = app.filters[column];
+            return !wanted || safeText(row[column]) === wanted;
+          });
+        });
+
+        if (app.sortKey) {
+          const key = app.sortKey;
+          const direction = app.sortDirection;
+          rows = rows.slice().sort((left, right) => {
+            const result = compareValues(left[key], right[key]);
+            return result * direction;
+          });
+        }
+
+        app.filteredRows = rows;
+        const pageCount = Math.max(1, Math.ceil(rows.length / app.pageSize));
+        if (app.page > pageCount) {
+          app.page = pageCount;
+        }
+        if (app.page < 1) {
+          app.page = 1;
+        }
+        renderTable();
+        renderPagination();
+      }
+
+      function renderHeader() {
+        const thead = $('table-head');
+        clear(thead);
+        const row = el('tr');
+        app.columns.forEach((column) => {
+          const th = el('th');
+          const button = el('button', 'sort-button');
+          button.type = 'button';
+          button.dataset.column = column;
+          button.setAttribute('aria-label', `Sort by ${column}`);
+          button.appendChild(document.createTextNode(column));
+          const indicator = el('span', 'sort-indicator');
+          indicator.dataset.indicatorFor = column;
+          indicator.textContent = app.sortKey === column ? (app.sortDirection === 1 ? '▲' : '▼') : '';
+          button.appendChild(indicator);
+          button.addEventListener('click', () => {
+            if (app.sortKey === column) {
+              app.sortDirection = app.sortDirection === 1 ? -1 : 1;
+            } else {
+              app.sortKey = column;
+              app.sortDirection = 1;
+            }
+            app.page = 1;
+            renderHeader();
+            applyFiltersAndRender();
+          });
+          th.appendChild(button);
+          row.appendChild(th);
+        });
+        thead.appendChild(row);
+      }
+
+      function renderTable() {
+        const tbody = $('table-body');
+        clear(tbody);
+        const start = (app.page - 1) * app.pageSize;
+        const pageRows = app.filteredRows.slice(start, start + app.pageSize);
+        pageRows.forEach((rowData) => {
+          const tr = el('tr');
+          tr.tabIndex = 0;
+          tr.dataset.rowKey = app.columns.map((column) => safeText(rowData[column])).join('\u001f');
+          app.columns.forEach((column) => {
+            const td = el('td');
+            td.appendChild(el('span', 'cell-text', textOrDash(rowData[column])));
+            td.title = safeText(rowData[column]);
+            tr.appendChild(td);
+          });
+          tr.addEventListener('click', () => openRowModal(rowData));
+          tr.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              openRowModal(rowData);
+            }
+          });
+          tbody.appendChild(tr);
+        });
+        $('empty-state').hidden = app.filteredRows.length !== 0;
+        $('evidence-table').hidden = app.filteredRows.length === 0;
+        $('result-count').textContent = `${app.filteredRows.length} of ${app.rows.length} rows shown after search/filters`;
+      }
+
+      function renderPagination() {
+        const pageCount = Math.max(1, Math.ceil(app.filteredRows.length / app.pageSize));
+        $('page-status').textContent = `Page ${app.page} of ${pageCount}`;
+        $('prev-page-btn').disabled = app.page <= 1;
+        $('next-page-btn').disabled = app.page >= pageCount;
+      }
+
+      function openRowModal(rowData) {
+        setText('detail-curated-record-id', rowData.curated_record_id);
+        setText('detail-evidence-entry-id', rowData.evidence_entry_id);
+        setText('detail-canonical-entity-id', rowData.canonical_entity_id);
+        setText('detail-registry-id', rowData.registry_id);
+        $('detail-exact-span').textContent = textOrDash(rowData.exact_span);
+        $('modal-title').textContent = textOrDash(rowData.curated_record_id || rowData.evidence_entry_id || 'Evidence row');
+        const body = $('detail-table-body');
+        clear(body);
+        app.columns.forEach((column) => {
+          const tr = el('tr');
+          tr.appendChild(el('td', '', column));
+          tr.appendChild(el('td', '', textOrDash(rowData[column])));
+          body.appendChild(tr);
+        });
+        $('row-modal').hidden = false;
+        document.body.classList.add('modal-open');
+        $('modal-close-btn').focus();
+      }
+
+      function closeRowModal() {
+        $('row-modal').hidden = true;
+        document.body.classList.remove('modal-open');
+      }
+
+      function csvEscape(value) {
+        const text = safeText(value);
+        if (/[",\r\n]/.test(text)) {
+          return `"${text.replace(/"/g, '""')}"`;
+        }
+        return text;
+      }
+
+      function exportFilteredCsv() {
+        const lines = [app.columns.map(csvEscape).join(',')];
+        app.filteredRows.forEach((row) => {
+          lines.push(app.columns.map((column) => csvEscape(row[column])).join(','));
+        });
+        const blob = new Blob([`\ufeff${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        const study = safeText((app.data && app.data.study_id) || 'portal').replace(/[^A-Za-z0-9_.-]+/g, '_') || 'portal';
+        link.href = url;
+        link.download = `${study}_filtered_evidence.csv`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      function bindEvents() {
+        $('search-input').addEventListener('input', (event) => {
+          app.search = event.target.value;
+          app.page = 1;
+          applyFiltersAndRender();
+        });
+        $('page-size-select').addEventListener('change', (event) => {
+          app.pageSize = Number(event.target.value) || 25;
+          app.page = 1;
+          applyFiltersAndRender();
+        });
+        $('prev-page-btn').addEventListener('click', () => {
+          app.page -= 1;
+          applyFiltersAndRender();
+        });
+        $('next-page-btn').addEventListener('click', () => {
+          app.page += 1;
+          applyFiltersAndRender();
+        });
+        $('export-csv-btn').addEventListener('click', exportFilteredCsv);
+        $('modal-close-btn').addEventListener('click', closeRowModal);
+        $('modal-done-btn').addEventListener('click', closeRowModal);
+        $('row-modal').addEventListener('click', (event) => {
+          if (event.target === $('row-modal')) {
+            closeRowModal();
+          }
+        });
+        document.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && !$('row-modal').hidden) {
+            closeRowModal();
+          }
+        });
+      }
+
+      function showLoadError(error) {
+        const node = $('load-error');
+        node.hidden = false;
+        node.textContent = `Unable to load static portal artifacts. Serve this directory over a static web server or GitHub Pages/Zenodo-style static hosting so portal_data.json and portal_manifest.json can be fetched from the same directory. Details: ${error.message}`;
+        $('result-count').textContent = 'Portal data unavailable';
+      }
+
+      async function init() {
+        bindEvents();
+        try {
+          const pair = await Promise.all([fetchJson(FILES.data), fetchJson(FILES.manifest)]);
+          app.data = pair[0];
+          app.manifest = pair[1];
+          app.rows = Array.isArray(app.data.rows) ? app.data.rows.filter((row) => row && typeof row === 'object') : [];
+          deriveColumns();
+          populateProvenance();
+          populateFilters();
+          renderHeader();
+          applyFiltersAndRender();
+        } catch (error) {
+          showLoadError(error);
+        }
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>
