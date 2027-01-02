@@ -1,0 +1,815 @@
+{
+  "schema_version": 1,
+  "cases": {
+    "primary_panel_too_few_layers": {
+      "expected_error": "at least 3 layers",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_curve",
+              "mirrored_probability_histogram"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "missing_shared_axis_groups": {
+      "expected_error": "shared_axis_groups",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "empty_shared_axis_groups": {
+      "expected_error": "non-empty list",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "shared_axis_groups": [],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "unknown_palette": {
+      "expected_error": "Unknown editorial palette",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "rainbow_default",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "banned_exact_neon_custom_hex": {
+      "expected_error": "banned_colors.exact_hex",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#FF0000"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "neon_hsv_custom_hex": {
+      "expected_error": "saturation/value ceiling",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#FE0100"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "low_dpi": {
+      "expected_error": ">= 600",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 300,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "vector_pdf_false": {
+      "expected_error": "exactly true",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": false
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "duplicate_panel_ids": {
+      "expected_error": "Duplicate panel id",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "#A7C7DF"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "a",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "malformed_custom_hex": {
+      "expected_error": "Invalid hex color",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": [
+          "#4F88B7",
+          "not-a-color"
+        ],
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    },
+    "null_custom_hex": {
+      "expected_error": "must be a list",
+      "spec": {
+        "figure_id": "fig2_medai4s_calibration_dca",
+        "canvas_in": {
+          "width": 7.2,
+          "height": 5.4
+        },
+        "export": {
+          "dpi": 600,
+          "vector_pdf": true
+        },
+        "palette": "nature_clinical_slate",
+        "custom_hex": null,
+        "shared_axis_groups": [
+          {
+            "id": "cohort_probability_axis",
+            "axis": "x",
+            "tracks": [
+              "cohort_strip",
+              "calibration_track",
+              "decision_curve_track"
+            ]
+          }
+        ],
+        "panels": [
+          {
+            "id": "a",
+            "role": "primary_data",
+            "primitive": "plot_calib_mirror_dca",
+            "size_in": {
+              "width": 4.3,
+              "height": 3.1
+            },
+            "layers": [
+              "calibration_ci_ribbon",
+              "calibration_curve",
+              "mirrored_probability_histogram",
+              "clinical_net_benefit_gain_region"
+            ],
+            "custom_hex": [
+              "#D98A6C"
+            ]
+          },
+          {
+            "id": "b",
+            "role": "auxiliary",
+            "primitive": "build_inline_spark_dashboard",
+            "size_in": {
+              "width": 2.4,
+              "height": 3.1
+            },
+            "layers": [
+              "cohort_sample_size_bar",
+              "inline_mini_boxplot"
+            ]
+          },
+          {
+            "id": "c",
+            "role": "inset",
+            "primitive": "plot_radial_callout_donut",
+            "size_in": {
+              "width": 1.5,
+              "height": 1.4
+            },
+            "layers": [
+              "center_hollow_donut",
+              "radial_callout_leaders"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

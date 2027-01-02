@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "fixture_note": "Deterministic offline Europe PMC style records for medfig-medai4s unit tests; not live literature metadata.",
+  "papers": [
+    {
+      "pmcid": "PMC90026001",
+      "pmid": "40260001",
+      "doi": "10.1038/s41591-026-00001-x",
+      "title": "Prospective calibration and decision-curve gating of a multimodal oncology foundation model",
+      "journal": "Nat Med",
+      "year": 2026,
+      "license": "Creative Commons Attribution 4.0 International (CC BY 4.0)",
+      "github_repos": [
+        "https://github.com/medai4s/oncology-calibration-benchmark"
+      ],
+      "zenodo_repos": [
+        "https://zenodo.org/records/15000001"
+      ],
+      "figures": [
+        {
+          "label": "Fig. 1",
+          "caption": "Study design, multinational cohort coupling and locked calibration assessment across external validation sites.",
+          "href": "s41591_2026_00001_Fig1_HTML",
+          "stem": "s41591_2026_00001_Fig1_HTML"
+        },
+        {
+          "label": "Fig. 2",
+          "caption": "Calibration curves with confidence ribbons, mirrored predicted-probability histograms and decision-curve net-benefit gain regions.",
+          "href": "s41591_2026_00001_Fig2_HTML",
+          "stem": "s41591_2026_00001_Fig2_HTML"
+        },
+        {
+          "label": "Extended Data Fig. 1",
+          "caption": "Supplementary cohort inclusion diagram that must be skipped by the main-figure hunter.",
+          "href": "s41591_2026_00001_Fig7_HTML",
+          "stem": "s41591_2026_00001_Fig7_HTML"
+        }
+      ]
+    },
+    {
+      "pmcid": "PMC90026002",
+      "pmid": "40260002",
+      "doi": "10.1038/s41586-026-00002-y",
+      "title": "Forensic bias autopsy for clinical multimodal AI across hospitals, scanners and missingness regimes",
+      "journal": "Nature",
+      "year": 2026,
+      "license": "Creative Commons Attribution 4.0 International (CC BY 4.0)",
+      "github_repos": [
+        "https://github.com/medai4s/forensic-bias-autopsy",
+        "https://github.com/medai4s/locked-track-composition"
+      ],
+      "zenodo_repos": [],
+      "figures": [
+        {
+          "label": "Fig. 1",
+          "caption": "Axis-locked multi-track cohort coverage matrix coupled to marginal evidence bars and source partition rules.",
+          "href": "41586_2026_00002_Fig1_HTML",
+          "stem": "41586_2026_00002_Fig1_HTML"
+        },
+        {
+          "label": "Fig. 2",
+          "caption": "In-situ semantic gap ribbons and scanner-stratified shortcut-bias trajectories across nested validation cohorts.",
+          "href": "41586_2026_00002_Fig2_HTML",
+          "stem": "41586_2026_00002_Fig2_HTML"
+        }
+      ]
+    }
+  ]
+}
