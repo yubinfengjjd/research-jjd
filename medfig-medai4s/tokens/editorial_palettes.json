@@ -1,0 +1,347 @@
+{
+  "schema_version": 2,
+  "design_system": "medfig-medai4s",
+  "calibrated_from": [
+    "Nature 2024 PMC11655358 Fig. 1b-c (MSK-CHORD)",
+    "Nature Medicine 2025 PMC11835752 Fig. 5a-b (PDAC Actionability & Alluvial)",
+    "Nature 2025 PMC12589094 Fig. 5a-g (Delphi-2M Forensic Bias Autopsy)",
+    "Nature Biotechnology 2026 PMC13090125 Fig. 4 (DreaMS)",
+    "Nature Medicine 2026 PMC13472881 Fig. 2 & 5 (COMPASS)",
+    "Nature Biomedical Engineering 2026 PMC13658014 Fig. 4 (CT-CLIP) & PMC13717466 Fig. 5 (TRUECAM)",
+    "Nature Cancer 2026 PMC13893585 Fig. 4 (LuCaS+)",
+    "Nature Aging 2026 PMC12823432 Fig. 3 (Organ Clocks)"
+  ],
+  "typography": {
+    "family_sans": "Arial",
+    "fallback_sans": "Helvetica",
+    "panel_letter_pt": 8.0,
+    "panel_letter_face": "bold",
+    "panel_title_pt": 7.5,
+    "axis_title_pt": 7.0,
+    "axis_text_pt": 6.0,
+    "legend_title_pt": 6.5,
+    "legend_text_pt": 6.0,
+    "annotation_pt": 5.8,
+    "cell_label_pt": 5.5,
+    "scale_reference_width_in": 7.2
+  },
+  "strokes": {
+    "tier_primary_pt": 1.10,
+    "tier_secondary_pt": 0.50,
+    "tier_hairline_pt": 0.35,
+    "axis_line_pt": 0.50,
+    "tick_line_pt": 0.50,
+    "tick_length_pt": 2.4,
+    "grid_major_pt": 0.35,
+    "reference_dashed_pt": 0.50,
+    "curve_primary_pt": 1.10,
+    "curve_secondary_pt": 0.75,
+    "tile_border_pt": 0.35,
+    "frame_box_pt": 0.50
+  },
+  "color_gates": {
+    "exact_banned_hex": [
+      "#FF0000",
+      "#00FF00",
+      "#0000FF",
+      "#FFFF00",
+      "#00FFFF",
+      "#FF00FF",
+      "#FF0033",
+      "#00FF33",
+      "#33FF00",
+      "#FF3300",
+      "#FF00CC",
+      "#CCFF00"
+    ],
+    "max_neon_hsv_saturation": 0.90,
+    "max_neon_hsv_value": 0.92,
+    "min_categorical_delta_e00": 12.0,
+    "forbid_categorical_pure_red_green_pair": true,
+    "note": "Enforce muted editorial saturation, perceptual separability (CIEDE2000 >= 12), WCAG auto-contrast text, and directional-only red/green semantics."
+  },
+  "palettes": {
+    "nature_clinical_slate": {
+      "label": "Nature Clinical Slate (MSK-CHORD / Delphi-2M / TRUECAM)",
+      "discrete": [
+        "#4F88B7",
+        "#68A89A",
+        "#D98A6C",
+        "#8F8AC4",
+        "#D8A45B",
+        "#5D6F80"
+      ],
+      "pastel": [
+        "#A7C7DF",
+        "#B1D5CD",
+        "#EBC3B4",
+        "#C7C4E3",
+        "#ECD1A8",
+        "#B8C4CF"
+      ],
+      "sequential": [
+        "#F3F7FB",
+        "#C8DCEB",
+        "#7EAED0",
+        "#4F88B7",
+        "#234E73"
+      ],
+      "diverging": [
+        "#3B6E9C",
+        "#9EC1DD",
+        "#F8F9FA",
+        "#E4A48E",
+        "#B64D3E"
+      ],
+      "semantic": {
+        "highlight": "#2B5C8F",
+        "alert": "#C05A4B",
+        "positive": "#4E9A8B",
+        "baseline": "#8C98A4",
+        "gap_fill": "#E7ECEF",
+        "window_fill": "#EEF3F7",
+        "trough": "#F4F6F8",
+        "warm_trough": "#F7F5F2",
+        "grid": "#E6EAEE",
+        "rule": "#CBD3DC",
+        "muted_ink": "#5C6773",
+        "ink": "#1A1F24"
+      }
+    },
+    "natmed_amber_teal": {
+      "label": "Nature Medicine Amber-Teal (Alluvial / COMPASS / DreaMS)",
+      "discrete": [
+        "#3A8F85",
+        "#E48D64",
+        "#4D7EA8",
+        "#9B6BA4",
+        "#DDA955",
+        "#A85852"
+      ],
+      "pastel": [
+        "#98D1C9",
+        "#F4C1A9",
+        "#A3BFD8",
+        "#CEB3D4",
+        "#EED3A3",
+        "#DDAEA9"
+      ],
+      "sequential": [
+        "#F4F8F7",
+        "#C2E2DC",
+        "#75BEB3",
+        "#3A8F85",
+        "#1F5751"
+      ],
+      "diverging": [
+        "#2B6D88",
+        "#9CC9D9",
+        "#FAFAFA",
+        "#F0B693",
+        "#C55A42"
+      ],
+      "semantic": {
+        "highlight": "#3A8F85",
+        "alert": "#C8644F",
+        "positive": "#4F8F7E",
+        "baseline": "#8E9694",
+        "gap_fill": "#EAECEB",
+        "window_fill": "#F3EFE8",
+        "trough": "#F5F6F5",
+        "warm_trough": "#F9F6F1",
+        "grid": "#E7EAE9",
+        "rule": "#CCD2D0",
+        "muted_ink": "#596260",
+        "ink": "#1B1F1E"
+      }
+    },
+    "cell_morandi_plum": {
+      "label": "Cell Morandi Plum (CT-CLIP / LuCaS+ / Actionability)",
+      "discrete": [
+        "#7D4E7B",
+        "#4B9691",
+        "#CF7967",
+        "#5D78AE",
+        "#C9A052",
+        "#6E6775"
+      ],
+      "pastel": [
+        "#C3A6C2",
+        "#A6D1CE",
+        "#E9BBB1",
+        "#B0C0DF",
+        "#E5CFA7",
+        "#BCB7C2"
+      ],
+      "sequential": [
+        "#FAF5F8",
+        "#E3C9D8",
+        "#C18EAD",
+        "#8E557B",
+        "#542748"
+      ],
+      "diverging": [
+        "#3A7D82",
+        "#A4CED1",
+        "#FAF9FA",
+        "#D7A2BA",
+        "#7D3759"
+      ],
+      "semantic": {
+        "highlight": "#7D4E7B",
+        "alert": "#C46758",
+        "positive": "#4B938D",
+        "baseline": "#918B96",
+        "gap_fill": "#ECE9EE",
+        "window_fill": "#F5EEF2",
+        "trough": "#F7F5F7",
+        "warm_trough": "#F8F5F3",
+        "grid": "#EAE6EA",
+        "rule": "#D1C9D1",
+        "muted_ink": "#615A64",
+        "ink": "#1E1B20"
+      }
+    },
+    "lancet_diverging_ink": {
+      "label": "Lancet Diverging Ink (14-Psych / ProtGen / OrgClock)",
+      "discrete": [
+        "#2F5D8A",
+        "#C46B48",
+        "#4B8C75",
+        "#7B6AA6",
+        "#C89D46",
+        "#75828E"
+      ],
+      "pastel": [
+        "#94B2CE",
+        "#E4B49F",
+        "#A2C8BA",
+        "#BCB2D4",
+        "#E4CE9F",
+        "#B1BCC6"
+      ],
+      "sequential": [
+        "#F3F6FA",
+        "#BFD4E8",
+        "#74A1C9",
+        "#2F5D8A",
+        "#163452"
+      ],
+      "diverging": [
+        "#2A5B8C",
+        "#8FB6D9",
+        "#F7F7F7",
+        "#E6A58A",
+        "#B24634"
+      ],
+      "semantic": {
+        "highlight": "#2F5D8A",
+        "alert": "#B64D3E",
+        "positive": "#46836D",
+        "baseline": "#838F9B",
+        "gap_fill": "#E7ECF0",
+        "window_fill": "#EEF2F6",
+        "trough": "#F3F5F7",
+        "warm_trough": "#F7F6F3",
+        "grid": "#E5E9ED",
+        "rule": "#C9D0D8",
+        "muted_ink": "#56616D",
+        "ink": "#171C22"
+      }
+    },
+    "natbiotech_botanical_mist": {
+      "label": "Nature Biotechnology Botanical Mist (DreaMS 2026 / OrgClock 2026)",
+      "discrete": [
+        "#3E8E87",
+        "#5479B5",
+        "#D67D8D",
+        "#9A7EB8",
+        "#CFA158",
+        "#5F776F"
+      ],
+      "pastel": [
+        "#9FD1CC",
+        "#AEC2E0",
+        "#ECC0C8",
+        "#CEC0DF",
+        "#EBD2A9",
+        "#B3C3BD"
+      ],
+      "sequential": [
+        "#F2F8F7",
+        "#C3E2DF",
+        "#79BFB9",
+        "#3E8E87",
+        "#1E5550"
+      ],
+      "diverging": [
+        "#3D6DA8",
+        "#A3C0E0",
+        "#F8F9FA",
+        "#E8A8B4",
+        "#B84F64"
+      ],
+      "semantic": {
+        "highlight": "#3E8E87",
+        "alert": "#C05B6E",
+        "positive": "#3E8E87",
+        "baseline": "#879490",
+        "gap_fill": "#E9EEED",
+        "window_fill": "#F1F5F4",
+        "trough": "#F4F7F6",
+        "warm_trough": "#F7F5F2",
+        "grid": "#E6ECEA",
+        "rule": "#C9D4D1",
+        "muted_ink": "#566561",
+        "ink": "#19201E"
+      }
+    },
+    "natcancer_terracotta_cobalt": {
+      "label": "Nature Cancer Terracotta-Cobalt (LuCaS+ 2026 / CT-CLIP 2026)",
+      "discrete": [
+        "#3E5B99",
+        "#3B9994",
+        "#C96F57",
+        "#A6597A",
+        "#D19C4A",
+        "#687584"
+      ],
+      "pastel": [
+        "#A1B2D6",
+        "#9ED2CF",
+        "#E7B8AB",
+        "#D6AEC0",
+        "#EAD0A4",
+        "#B8C0C9"
+      ],
+      "sequential": [
+        "#F4F6FB",
+        "#C5D2EA",
+        "#7E98CA",
+        "#3E5B99",
+        "#20335D"
+      ],
+      "diverging": [
+        "#2D7F7B",
+        "#99CBC8",
+        "#F8F8F9",
+        "#E3A494",
+        "#B54B35"
+      ],
+      "semantic": {
+        "highlight": "#3E5B99",
+        "alert": "#BC5842",
+        "positive": "#3B9994",
+        "baseline": "#8A929C",
+        "gap_fill": "#EAEDF1",
+        "window_fill": "#F2F3F7",
+        "trough": "#F5F6F8",
+        "warm_trough": "#F8F5F3",
+        "grid": "#E6E8EC",
+        "rule": "#CBD0D8",
+        "muted_ink": "#5A626D",
+        "ink": "#1A1D24"
+      }
+    }
+  }
+}

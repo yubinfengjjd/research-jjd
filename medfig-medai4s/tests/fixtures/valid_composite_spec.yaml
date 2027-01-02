@@ -1,0 +1,55 @@
+figure_id: fig2_medai4s_calibration_dca
+kind: main
+canvas_in:
+  width: 7.2
+  height: 5.4
+export:
+  dpi: 600
+  vector_pdf: true
+palette: nature_clinical_slate
+custom_hex:
+  - "#4F88B7"
+  - "#A7C7DF"
+shared_axis_groups:
+  - id: cohort_probability_axis
+    axis: x
+    tracks:
+      - calibration_track
+      - decision_curve_track
+panels:
+  - id: a
+    role: composite_anchor
+    primitive: plot_calib_mirror_dca
+    coupled_tracks: 2
+    data_granularity: subject_level
+    n_per_group: 48
+    size_in:
+      width: 4.3
+      height: 3.1
+    layers:
+      - calibration_ci_ribbon
+      - calibration_curve
+      - mirrored_probability_histogram
+      - clinical_net_benefit_gain_region
+    custom_hex:
+      - "#D98A6C"
+  - id: b
+    role: focused_single
+    primitive: plot_focused_parity_or_roc
+    data_granularity: subject_level
+    n_per_group: 52
+    size_in:
+      width: 2.4
+      height: 3.1
+    layers:
+      - roc_mean_curve
+      - roc_sd_ribbon
+  - id: c
+    role: inset
+    primitive: plot_radial_callout_donut
+    size_in:
+      width: 1.5
+      height: 1.4
+    layers:
+      - center_hollow_donut
+      - radial_callout_leaders
