@@ -1,4 +1,5 @@
 figure_id: fig2_medai4s_calibration_dca
+kind: main
 canvas_in:
   width: 7.2
   height: 5.4
@@ -13,13 +14,15 @@ shared_axis_groups:
   - id: cohort_probability_axis
     axis: x
     tracks:
-      - cohort_strip
       - calibration_track
       - decision_curve_track
 panels:
   - id: a
-    role: primary_data
+    role: composite_anchor
     primitive: plot_calib_mirror_dca
+    coupled_tracks: 2
+    data_granularity: subject_level
+    n_per_group: 48
     size_in:
       width: 4.3
       height: 3.1
@@ -31,14 +34,16 @@ panels:
     custom_hex:
       - "#D98A6C"
   - id: b
-    role: auxiliary
-    primitive: build_inline_spark_dashboard
+    role: focused_single
+    primitive: plot_focused_parity_or_roc
+    data_granularity: subject_level
+    n_per_group: 52
     size_in:
       width: 2.4
       height: 3.1
     layers:
-      - cohort_sample_size_bar
-      - inline_mini_boxplot
+      - roc_mean_curve
+      - roc_sd_ribbon
   - id: c
     role: inset
     primitive: plot_radial_callout_donut
