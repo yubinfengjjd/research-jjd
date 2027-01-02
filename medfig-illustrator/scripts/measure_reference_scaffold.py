@@ -2359,9 +2359,9 @@ def _match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, sx, sy, vb_x,
         used_rc.add(ri)
         used_sc.add(si)
 
-    # Match arrowheads for reference connectors that exhibited an arrowhead hint.
-    # Require both proximity to the reference TIP end (rc["end"], not tail rc["start"])
-    # and directional alignment between the SVG arrowhead polygon and rc["end"] - rc["start"].
+    # Match arrowheads for reference connectors that exhibited an arrowhead hint in two passes.
+    # Pass 1: claim all valid tip-aligned, direction-aligned matches first so bidirectional
+    # arrows and neighbouring outgoing heads are never misclassified as reversed.
     ref_arrows = [rc for rc in ref_conns if rc.get("has_arrowhead_hint")]
     arrow_tol = max(24.0, 0.03 * max_side)
     scaled_heads = []
@@ -2370,29 +2370,24 @@ def _match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, sx, sy, vb_x,
         hy = (ah["cy"] - vb_y) * sy
         scaled_pts = [((px - vb_x) * sx, (py - vb_y) * sy) for px, py in ah.get("points", ())]
         dirs = _arrowhead_directions(scaled_pts)
-        scaled_heads.append((hx, hy, ah["id"], dirs))
+        scaled_heads.append((hx, hy, ah["id"], dirs, scaled_pts))
     arrow_pairs = []
-    direction_rejected = set()
-    reversed_candidates = []
+    ref_dirs = []
     for ri, rc in enumerate(ref_arrows):
         rx1, ry1 = rc["start"]
         rx2, ry2 = rc["end"]
         ref_dir = _unit_vec(rx2 - rx1, ry2 - ry1)
-        for ai, (hx, hy, _, dirs) in enumerate(scaled_heads):
+        ref_dirs.append(ref_dir)
+        for ai, (hx, hy, _, dirs, _) in enumerate(scaled_heads):
             d_tip = math.hypot(hx - rx2, hy - ry2)
             d_tail = math.hypot(hx - rx1, hy - ry1)
             if d_tip > arrow_tol or d_tip > d_tail:
                 continue
             if ref_dir is None or not dirs:
-                direction_rejected.add((ri, ai))
                 continue
             best_dot = max(sd[0] * ref_dir[0] + sd[1] * ref_dir[1] for sd in dirs)
-            if best_dot < ARROW_DIR_COS_MIN:
-                direction_rejected.add((ri, ai))
-                if best_dot < ARROW_DIR_REVERSED_COS_MAX:
-                    reversed_candidates.append((ri, ai))
-                continue
-            arrow_pairs.append((d_tip, -best_dot, ri, ai))
+            if best_dot >= ARROW_DIR_COS_MIN:
+                arrow_pairs.append((d_tip, -best_dot, ri, ai))
     arrow_pairs.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     used_ra, used_sa = set(), set()
     for _, _, ri, ai in arrow_pairs:
@@ -2400,12 +2395,43 @@ def _match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, sx, sy, vb_x,
             continue
         used_ra.add(ri)
         used_sa.add(ai)
-    arrow_direction_rejected_count = len(
-        {(ri, ai) for ri, ai in direction_rejected if ri not in used_ra and ai not in used_sa}
-    )
-    arrow_reversed_count = len(
-        {(ri, ai) for ri, ai in reversed_candidates if ri not in used_ra and ai not in used_sa}
-    )
+
+    # Pass 2: inspect ONLY unmatched reference arrows against remaining unmatched SVG heads.
+    # Flag explicit target-end misorientation (e.g. 90 deg or 180 deg) and start-end reversals
+    # (A -> B redrawn as B -> A), while leaving purely missing arrowheads to match-rate/WARN.
+    direction_rejected = set()
+    reversed_candidates = set()
+    for ri, rc in enumerate(ref_arrows):
+        if ri in used_ra:
+            continue
+        rx1, ry1 = rc["start"]
+        rx2, ry2 = rc["end"]
+        ref_dir = ref_dirs[ri]
+        for ai, (hx, hy, _, dirs, scaled_pts) in enumerate(scaled_heads):
+            if ai in used_sa:
+                continue
+            d_tip = math.hypot(hx - rx2, hy - ry2)
+            d_tail = math.hypot(hx - rx1, hy - ry1)
+            if d_tip <= arrow_tol and d_tip <= d_tail:
+                if ref_dir is None or not dirs:
+                    direction_rejected.add((ri, ai))
+                    continue
+                best_dot = max(sd[0] * ref_dir[0] + sd[1] * ref_dir[1] for sd in dirs)
+                if best_dot < ARROW_DIR_COS_MIN:
+                    direction_rejected.add((ri, ai))
+                    if best_dot < ARROW_DIR_REVERSED_COS_MAX:
+                        reversed_candidates.add((ri, ai))
+                continue
+            d_start_min = min(
+                [d_tail, *(math.hypot(px - rx1, py - ry1) for px, py in scaled_pts)]
+            )
+            if d_start_min <= arrow_tol and ref_dir is not None and dirs:
+                best_dot = max(sd[0] * ref_dir[0] + sd[1] * ref_dir[1] for sd in dirs)
+                if best_dot < ARROW_DIR_REVERSED_COS_MAX:
+                    direction_rejected.add((ri, ai))
+                    reversed_candidates.add((ri, ai))
+    arrow_direction_rejected_count = len(direction_rejected)
+    arrow_reversed_count = len(reversed_candidates)
 
     return {
         "reference_connector_count": len(ref_conns),
@@ -2659,7 +2685,10 @@ def compare_svg_to_reference(
         fail_reasons.append("connector_match_rate")
     if conn_stats["reference_arrow_count"] > 0 and conn_stats["arrow_match_rate"] < 0.70:
         fail_reasons.append("arrow_match_rate")
-    if conn_stats.get("arrow_reversed_count", 0) > 0:
+    if (
+        conn_stats.get("arrow_direction_rejected_count", 0) > 0
+        or conn_stats.get("arrow_reversed_count", 0) > 0
+    ):
         fail_reasons.append("arrow_direction_mismatch")
     if text_stats["reference_text_count"] > 0 and text_stats["text_match_rate"] < 0.70:
         fail_reasons.append("text_match_rate")

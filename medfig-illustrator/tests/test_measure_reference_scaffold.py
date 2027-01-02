@@ -575,6 +575,136 @@ class PaletteAndCompareTest(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["matched_arrow_count"], 3)
 
+    def _five_arrow_fixture(self):
+        reference = self.tmp / "five-arrows-reference.png"
+        write_reference(reference)
+        with Image.open(reference) as im:
+            draw = ImageDraw.Draw(im)
+            for x0, x1 in ((200, 280), (700, 780)):
+                draw_arrow(draw, x0, 650, x1)
+            im.save(reference)
+        svg_text = accurate_svg()
+        extra = []
+        for idx, (x0, x1) in enumerate(((200, 280), (700, 780)), start=4):
+            extra.append(
+                f'<line id="arrow-{idx}-shaft" x1="{x0}" y1="650" x2="{x1 - 11}" y2="650" '
+                'stroke="#4D4D4D" stroke-width="3" data-collision-role="connector"/>'
+            )
+            extra.append(
+                f'<polygon id="arrow-{idx}-head" points="{x1},650 {x1 - 11},643 {x1 - 11},657" '
+                'fill="#4D4D4D" data-collision-role="arrow"/>'
+            )
+        svg_text = svg_text.replace("</svg>", "\n".join(extra) + "\n</svg>")
+        return reference, svg_text
+
+    def test_compare_multi_arrow_single_90_180_and_start_reversal_fail(self):
+        import xml.etree.ElementTree as ET
+
+        reference, base_svg = self._five_arrow_fixture()
+        ns = "{http://www.w3.org/2000/svg}"
+        ET.register_namespace("", "http://www.w3.org/2000/svg")
+
+        # Baseline control succeeds with all detected arrows aligned (reference_text_count
+        # can include an extra detected glyph-like fragment on the added arrow inside container).
+        ok_svg = self.tmp / "five-correct.svg"
+        ok_svg.write_text(base_svg, encoding="utf-8")
+        ok_rep = self.tmp / "five-correct.json"
+        proc = run_cli(["compare", "--reference", str(reference), "--svg", str(ok_svg), "--report", str(ok_rep)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        ok_data = json.loads(ok_rep.read_text(encoding="utf-8"))
+        self.assertIn(ok_data["status"], ("PASS", "WARN"))
+        self.assertEqual(ok_data["fail_reasons"], [])
+        self.assertEqual(ok_data["matched_arrow_count"], ok_data["reference_arrow_count"])
+        self.assertEqual(ok_data["arrow_match_rate"], 1.0)
+        self.assertEqual(ok_data["arrow_direction_rejected_count"], 0)
+
+        for mode, expect_reversed in (("one_90", False), ("one_180", True), ("reverse_link", True)):
+            with self.subTest(mode=mode):
+                root = ET.fromstring(base_svg)
+                first = next(root.iter(ns + "polygon"))
+                if mode == "one_90":
+                    first.set("transform", "rotate(90 412.666666667 155)")
+                elif mode == "one_180":
+                    first.set("transform", "rotate(180 412.666666667 155)")
+                elif mode == "reverse_link":
+                    first.set("transform", "translate(-1 0)")
+                    first.set("points", "340,155 351,148 351,162")
+                    shaft = next(n for n in root.iter(ns + "line") if n.get("id") == "arrow-1-shaft")
+                    shaft.set("x1", "351")
+                    shaft.set("x2", "420")
+                cand = self.tmp / f"five-{mode}.svg"
+                cand.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8")
+                rep = self.tmp / f"five-{mode}.json"
+                proc = run_cli(["compare", "--reference", str(reference), "--svg", str(cand), "--report", str(rep)])
+                self.assertEqual(proc.returncode, 2, f"{mode}: {proc.stdout}\n{proc.stderr}")
+                data = json.loads(rep.read_text(encoding="utf-8"))
+                self.assertEqual(data["status"], "FAIL")
+                self.assertIn("arrow_direction_mismatch", data["fail_reasons"])
+                self.assertGreaterEqual(data["arrow_direction_rejected_count"], 1)
+                if expect_reversed:
+                    self.assertGreaterEqual(data["arrow_reversed_count"], 1)
+
+    def test_compare_multi_arrow_single_missing_stays_warn_without_direction_error(self):
+        import xml.etree.ElementTree as ET
+
+        reference, base_svg = self._five_arrow_fixture()
+        ns = "{http://www.w3.org/2000/svg}"
+        ET.register_namespace("", "http://www.w3.org/2000/svg")
+        root = ET.fromstring(base_svg)
+        first = next(root.iter(ns + "polygon"))
+        root.remove(first)
+        cand = self.tmp / "five-missing-one-head.svg"
+        cand.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8")
+        rep = self.tmp / "five-missing-one-head.json"
+        proc = run_cli(["compare", "--reference", str(reference), "--svg", str(cand), "--report", str(rep)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(rep.read_text(encoding="utf-8"))
+        self.assertEqual(data["status"], "WARN")
+        self.assertNotIn("arrow_direction_mismatch", data["fail_reasons"])
+        self.assertEqual(data["arrow_direction_rejected_count"], 0)
+        self.assertEqual(data["arrow_reversed_count"], 0)
+
+    def test_compare_bidirectional_arrow_passes_without_false_direction_mismatch(self):
+        # Single-line double-headed arrow (A <-> B) plus parallel opposite-direction pair.
+        ref_conns = [
+            {
+                "id": "conn_01",
+                "start": [100.0, 100.0],
+                "end": [220.0, 100.0],
+                "has_arrowhead_hint": True,
+            },
+            {
+                "id": "conn_02",
+                "start": [100.0, 160.0],
+                "end": [220.0, 160.0],
+                "has_arrowhead_hint": True,
+            },
+            {
+                "id": "conn_03",
+                "start": [220.0, 190.0],
+                "end": [100.0, 190.0],
+                "has_arrowhead_hint": True,
+            },
+        ]
+        svg_conns = [
+            {"id": "s1", "x1": 100.0, "y1": 100.0, "x2": 220.0, "y2": 100.0},
+            {"id": "s2", "x1": 100.0, "y1": 160.0, "x2": 220.0, "y2": 160.0},
+            {"id": "s3", "x1": 220.0, "y1": 190.0, "x2": 100.0, "y2": 190.0},
+        ]
+        svg_arrows = [
+            # Double-headed on conn_01: right head at end + left head at start.
+            {"id": "h1r", "cx": 212.67, "cy": 100.0, "points": [(220.0, 100.0), (209.0, 93.0), (209.0, 107.0)]},
+            {"id": "h1l", "cx": 107.33, "cy": 100.0, "points": [(100.0, 100.0), (111.0, 93.0), (111.0, 107.0)]},
+            # Parallel opposite-direction pair conn_02 / conn_03.
+            {"id": "h2", "cx": 212.67, "cy": 160.0, "points": [(220.0, 160.0), (209.0, 153.0), (209.0, 167.0)]},
+            {"id": "h3", "cx": 107.33, "cy": 190.0, "points": [(100.0, 190.0), (111.0, 183.0), (111.0, 197.0)]},
+        ]
+        stats = MRS._match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, 1.0, 1.0, 0.0, 0.0, 500.0)
+        self.assertEqual(stats["matched_arrow_count"], 3)
+        self.assertEqual(stats["arrow_match_rate"], 1.0)
+        self.assertEqual(stats["arrow_direction_rejected_count"], 0)
+        self.assertEqual(stats["arrow_reversed_count"], 0)
+
     def test_compare_r8_intentional_recolor_passes_with_spec(self):
         reference = self.tmp / "drifted-blue.png"
         write_blue_reference(reference, fill="#5190FB")
