@@ -2413,8 +2413,9 @@ def _match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, sx, sy, vb_x,
             d_tip = math.hypot(hx - rx2, hy - ry2)
             d_tail = math.hypot(hx - rx1, hy - ry1)
             if d_tip <= arrow_tol and d_tip <= d_tail:
+                # Skip shapes without an intrinsic pointing vector (e.g. symmetric diamond icons)
+                # so nearby decorative markers never trigger false direction mismatches.
                 if ref_dir is None or not dirs:
-                    direction_rejected.add((ri, ai))
                     continue
                 best_dot = max(sd[0] * ref_dir[0] + sd[1] * ref_dir[1] for sd in dirs)
                 if best_dot < ARROW_DIR_COS_MIN:

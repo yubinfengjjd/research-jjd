@@ -664,6 +664,55 @@ class PaletteAndCompareTest(unittest.TestCase):
         self.assertEqual(data["arrow_direction_rejected_count"], 0)
         self.assertEqual(data["arrow_reversed_count"], 0)
 
+    def test_compare_symmetric_diamond_near_missing_arrow_stays_warn(self):
+        import xml.etree.ElementTree as ET
+
+        reference, base_svg = self._five_arrow_fixture()
+        diamond_pts = [(420, 175), (425, 180), (420, 185), (415, 180)]
+        diamond_ref = self.tmp / "diamond-reference.png"
+        with Image.open(reference) as im:
+            ImageDraw.Draw(im).polygon(diamond_pts, fill="#4D4D4D")
+            im.save(diamond_ref)
+
+        ns = "{http://www.w3.org/2000/svg}"
+        ET.register_namespace("", "http://www.w3.org/2000/svg")
+        marker_pts = " ".join(f"{x},{y}" for x, y in diamond_pts)
+
+        # Positive control with diamond marker and all arrows present.
+        ok_root = ET.fromstring(base_svg)
+        ET.SubElement(ok_root, ns + "polygon", {
+            "id": "endpoint-marker", "points": marker_pts, "fill": "#4D4D4D", "data-collision-role": "icon",
+        })
+        ok_svg = self.tmp / "diamond-correct.svg"
+        ok_svg.write_text(ET.tostring(ok_root, encoding="unicode"), encoding="utf-8")
+        ok_rep = self.tmp / "diamond-correct.json"
+        proc = run_cli(["compare", "--reference", str(diamond_ref), "--svg", str(ok_svg), "--report", str(ok_rep)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        ok_data = json.loads(ok_rep.read_text(encoding="utf-8"))
+        self.assertEqual(ok_data["fail_reasons"], [])
+        self.assertEqual(ok_data["matched_arrow_count"], ok_data["reference_arrow_count"])
+        self.assertEqual(ok_data["arrow_direction_rejected_count"], 0)
+        self.assertEqual(ok_data["arrow_reversed_count"], 0)
+
+        # One missing arrow next to symmetric diamond icon must remain WARN / exit 0.
+        miss_root = ET.fromstring(base_svg)
+        miss_root.remove(next(miss_root.iter(ns + "polygon")))
+        ET.SubElement(miss_root, ns + "polygon", {
+            "id": "endpoint-marker", "points": marker_pts, "fill": "#4D4D4D", "data-collision-role": "icon",
+        })
+        miss_svg = self.tmp / "diamond-one-missing.svg"
+        miss_svg.write_text(ET.tostring(miss_root, encoding="unicode"), encoding="utf-8")
+        miss_rep = self.tmp / "diamond-one-missing.json"
+        proc = run_cli(["compare", "--reference", str(diamond_ref), "--svg", str(miss_svg), "--report", str(miss_rep)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        miss_data = json.loads(miss_rep.read_text(encoding="utf-8"))
+        self.assertEqual(miss_data["status"], "WARN")
+        self.assertEqual(miss_data["matched_arrow_count"], 3)
+        self.assertEqual(miss_data["reference_arrow_count"], 4)
+        self.assertEqual(miss_data["arrow_direction_rejected_count"], 0)
+        self.assertEqual(miss_data["arrow_reversed_count"], 0)
+        self.assertEqual(miss_data["fail_reasons"], [])
+
     def test_compare_bidirectional_arrow_passes_without_false_direction_mismatch(self):
         # Single-line double-headed arrow (A <-> B) plus parallel opposite-direction pair.
         ref_conns = [
