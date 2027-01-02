@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -182,6 +183,7 @@ def record_repair(
     )
 
 
+@lru_cache(maxsize=64)
 def font_path(family: str) -> Path | None:
     family_lower = family.lower()
     windows_fonts = Path("C:/Windows/Fonts")
@@ -199,12 +201,17 @@ def font_path(family: str) -> Path | None:
     return None
 
 
+@lru_cache(maxsize=256)
+def _cached_truetype_font(path_str: str, pixel_size: int):
+    return ImageFont.truetype(path_str, pixel_size)
+
+
 def text_metrics(content: str, family: str, size: float, line_height: float = 1.15) -> tuple[float, float]:
     lines = re.split(r"[\r\n]+", content) or [""]
     if ImageFont is not None:
         path = font_path(family)
         if path is not None:
-            font = ImageFont.truetype(str(path), max(1, round(size * 4)))
+            font = _cached_truetype_font(str(path), max(1, round(size * 4)))
             widths = []
             for line in lines:
                 box = font.getbbox(line or " ")

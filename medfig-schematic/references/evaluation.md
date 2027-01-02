@@ -1,6 +1,6 @@
 # 出图评估
 
-每张返回的图先跑 `image_check.py`，再按下表逐项目检，写进下一轮 `roundN.md` 开头的评估表（方面 / 结果 / 说明）。结果只用"通过 / 部分通过 / 不通过"；"不通过"必须写出具体位置和下一轮怎么改。
+每张生成或返回的图先过 `image_check.py`（自驱模式下由 `round_pack.py --record-output` 自动执行并落盘 `roundN_image_check.json`），再按下表逐项目检，写进下一轮 `roundN.md` 开头的评估表（方面 / 结果 / 说明）。结果只用"通过 / 部分通过 / 不通过"；"不通过"必须写出具体位置和下一轮怎么改。
 
 ## 1. 逻辑（先过这一组）
 
@@ -32,10 +32,12 @@
 | `dpi at … mm`（WARN） | 正常：生成图只是草稿，终稿在 Illustrator 里按草稿重绘或描摹 |
 | `off the palette`（WARN） | 看列出的主色在哪个元素上，下一轮给该元素写色值（P5）。浅色底和抗锯齿边缘按色板色的浅色调算，不计入 |
 | `not found in the image`（WARN） | 该类别色没用上或被画成别的颜色，下一轮点名 |
-| `drawn as about …`（WARN） | 生图模型常把类别色画亮、画饱和（`#0072B2` 常变成 `#3F90F4` 一类的亮蓝）。下一轮在每个用到该类别的元素后面重写色值；仍漂就在 Illustrator 里统一改色 |
+| `drawn as about …`（WARN） | 生图模型常把类别色画亮、画饱和（`#0072B2` 常变成 `#3F90F4` 一类的亮蓝）。下一轮在每个用到该类别的元素后面重写色值；仍漂就在 Illustrator 阶段由 `measure_reference_scaffold.py --spec schematic.yaml` 自动对齐回正色板 |
 | `colour drift merged them`（WARN） | 色板本来可分，画漂以后灰度分不开；先按上一条修色 |
 | `already in the palette`（WARN） | 色板本身灰度接近（Okabe-Ito 的绿和橙就是这样），每个类别色旁边必须有文字标签 |
 
-## 4. 定稿条件
+## 4. 自驱闭环上限与进 Illustrator 前单次审签定稿条件
 
-逻辑全部通过，美术没有"不通过"项，用户确认满意。定稿后交付：定稿图、最后一轮提示词、结构事实表，以及在 Illustrator 中要做的事（贴真实影像、按 180 mm 宽核对字号 ≥ 5–6 pt、必要时重绘为矢量）。
+- **自驱闭环上限**：Agent 内置生图模式最多自主迭代 **3 轮**（`--max-rounds 3`）。每轮必须依次通过 `prompt_check` (0 ERROR) → 生图 → `image_check` (0 ERROR) → 上表逻辑与美术核查；发现不通过项时用 `Keep everything else` 局部修改提示词进入下一轮。
+- **单次审签门（Pre-Illustrator Sign-off Gate）**：逻辑全部通过且美术没有"不通过"项（或达第 3 轮上限需老板裁决时），运行 `round_pack.py --dir <工作目录> --round N --prepare-handoff` 生成 `illustrator_handoff.json` 与 `signoff_summary.md`，连同定稿草图和 `round1.md` 结构事实表一次呈老板审签。
+- **审签通过后移交 `medfig-illustrator`**：直接把 `roundN_output.png` 作为 `untouched reference`、连同 `schematic.yaml` 与 `illustrator_handoff.json` 送入 `medfig-illustrator`，在 Illustrator 中完成：像素级几何量尺提取、R8 漂移色回正、真实医学影像位（`-AllowRaster`）贴入、按 180 mm 成品宽度核对字号 ≥ 8 pt（画板自动扩容）及真矢量活体文本三件套交付。

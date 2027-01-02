@@ -1,8 +1,10 @@
 # medfig-illustrator local workflow
 
-## 1. Analyze one complete reference
+## 1. Analyze one complete reference with local parametric measurement
 
-Keep the untouched source. Record every visible text run and major non-text object in a scene manifest with content, coordinates, dimensions, style, rotation, adjacency, z-index, and paint order. Use the complete reference as the source of truth.
+Keep the untouched source. Run `scripts/measure_reference_scaffold.py measure --image <ref> --out reference-measurements.json [--spec schematic.yaml] [--overlay-out ruler-overlay.png]` to extract exact canvas size, filled/outlined/dashed box coordinates, collinear grid guides, denoised interior median hex fills (plus canonical palette drift recovery when `--spec` is passed), connector endpoints, and text-line regions. This extractor is strictly parametric JSON and never traces contours or embeds the raster.
+
+Record every visible text run and major non-text object in a scene manifest with content, coordinates, dimensions, style, rotation, adjacency, z-index, and paint order grounded in those measurements. Use the complete reference as the source of truth.
 
 ## 2. Build one local Master SVG
 
@@ -14,7 +16,7 @@ The Master SVG and all job outputs share one allocated `shibielujingN` basename.
 
 ## 3. Normalize, review layout, and cache once
 
-Validate the Master SVG with `validate_vector_svg.py`. Resolve transforms and convert unsupported clipping, gradients, patterns, and effects to Illustrator-compatible solid geometry while preserving paint order, style, open/closed state, compound-path membership, stable identity, and live text.
+Validate the Master SVG with `validate_vector_svg.py` and run `scripts/measure_reference_scaffold.py compare --reference <ref> --svg <master.svg> [--spec schematic.yaml] --report fidelity-report.json` to verify 1:1 panel geometry and palette fidelity before caching. Resolve transforms and convert unsupported clipping, gradients, patterns, and effects to Illustrator-compatible solid geometry while preserving paint order, style, open/closed state, compound-path membership, stable identity, and live text.
 
 Assign stable IDs and explicit `data-container-id` values to boxed text. For unboxed labels near connectors, create transparent safe-zone containers and link them with `data-container-id`. Run `layout_guard.py --repair` before caching. Preserve short one-line labels through small 0.5 pt reductions before considering a taller wrap; long labels may wrap at semantic breakpoints first. The minimum font size is the greater of 75% of the original size and 8 pt; required internal padding is half the final font size. Any unresolved text-text, text-graphic, or text-container issue blocks playback.
 

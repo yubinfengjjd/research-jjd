@@ -199,41 +199,77 @@
     }
   }
 
+  var fontResolutionCache = {};
+  var fontIndexByKey = null;
+
+  function buildFontIndex() {
+    fontIndexByKey = {};
+    var totalFonts = app.textFonts.length;
+    for (var fontIndex = 0; fontIndex < totalFonts; fontIndex += 1) {
+      try {
+        var candidate = app.textFonts[fontIndex];
+        var candidateFamily = (candidate.family || candidate.name || "").toLowerCase();
+        var candidateName = (candidate.name || "").toLowerCase();
+        var entry = {
+          font: candidate,
+          family: candidateFamily,
+          name: candidateName,
+          style: (candidate.style || "").toLowerCase()
+        };
+        if (candidateFamily) {
+          if (!fontIndexByKey[candidateFamily]) fontIndexByKey[candidateFamily] = [];
+          fontIndexByKey[candidateFamily].push(entry);
+        }
+        if (candidateName && candidateName !== candidateFamily) {
+          if (!fontIndexByKey[candidateName]) fontIndexByKey[candidateName] = [];
+          fontIndexByKey[candidateName].push(entry);
+        }
+      } catch (ignoredFont) {}
+    }
+  }
+
   function resolveTextFont(textStyle) {
     var preferred = textStyle.fontFamily || "Arial";
     var preferredLower = preferred.toLowerCase();
     var wantsBold = (textStyle.fontWeight || "").indexOf("bold") >= 0 || parseInt(textStyle.fontWeight, 10) >= 600;
     var wantsItalic = (textStyle.fontStyle || "").indexOf("italic") >= 0 || (textStyle.fontStyle || "").indexOf("oblique") >= 0;
+    var cacheKey = preferredLower + "|" + (wantsBold ? "1" : "0") + "|" + (wantsItalic ? "1" : "0");
+    if (fontResolutionCache.hasOwnProperty(cacheKey)) {
+      return fontResolutionCache[cacheKey];
+    }
+    if (fontIndexByKey === null) {
+      buildFontIndex();
+    }
+    var candidates = fontIndexByKey[preferredLower] || [];
     var best = null;
     var bestScore = -100000;
-    for (var fontIndex = 0; fontIndex < app.textFonts.length; fontIndex += 1) {
-      try {
-        var candidate = app.textFonts[fontIndex];
-        var candidateFamily = (candidate.family || candidate.name || "").toLowerCase();
-        var candidateName = (candidate.name || "").toLowerCase();
-        if (candidateFamily !== preferredLower && candidateName !== preferredLower) continue;
-        var styleLower = (candidate.style || "").toLowerCase();
-        var candidateBold = styleLower.indexOf("bold") >= 0 || styleLower.indexOf("semibold") >= 0 || styleLower.indexOf("demi") >= 0;
-        var candidateHeavy = styleLower.indexOf("black") >= 0 || styleLower.indexOf("heavy") >= 0;
-        var candidateItalic = styleLower.indexOf("italic") >= 0 || styleLower.indexOf("oblique") >= 0;
-        var candidateCondensed = styleLower.indexOf("narrow") >= 0 || styleLower.indexOf("condensed") >= 0;
-        var score = 0;
-        if (candidateFamily === preferredLower) score += 100;
-        if (candidateName === preferredLower) score += 10;
-        score += candidateBold === wantsBold ? 40 : -40;
-        score += candidateItalic === wantsItalic ? 40 : -40;
-        if (!wantsBold && !wantsItalic && (styleLower === "regular" || styleLower === "roman" || styleLower === "normal")) score += 30;
-        if (wantsBold && styleLower === "bold") score += 30;
-        if (wantsItalic && !wantsBold && styleLower === "italic") score += 30;
-        if (wantsBold && wantsItalic && styleLower === "bold italic") score += 30;
-        if (candidateHeavy) score -= 80;
-        if (candidateCondensed) score -= 40;
-        if (score > bestScore) { best = candidate; bestScore = score; }
-      } catch (ignoredFont) {}
+    for (var fontIndex = 0; fontIndex < candidates.length; fontIndex += 1) {
+      var entry = candidates[fontIndex];
+      var candidateFamily = entry.family;
+      var candidateName = entry.name;
+      var styleLower = entry.style;
+      var candidateBold = styleLower.indexOf("bold") >= 0 || styleLower.indexOf("semibold") >= 0 || styleLower.indexOf("demi") >= 0;
+      var candidateHeavy = styleLower.indexOf("black") >= 0 || styleLower.indexOf("heavy") >= 0;
+      var candidateItalic = styleLower.indexOf("italic") >= 0 || styleLower.indexOf("oblique") >= 0;
+      var candidateCondensed = styleLower.indexOf("narrow") >= 0 || styleLower.indexOf("condensed") >= 0;
+      var score = 0;
+      if (candidateFamily === preferredLower) score += 100;
+      if (candidateName === preferredLower) score += 10;
+      score += candidateBold === wantsBold ? 40 : -40;
+      score += candidateItalic === wantsItalic ? 40 : -40;
+      if (!wantsBold && !wantsItalic && (styleLower === "regular" || styleLower === "roman" || styleLower === "normal")) score += 30;
+      if (wantsBold && styleLower === "bold") score += 30;
+      if (wantsItalic && !wantsBold && styleLower === "italic") score += 30;
+      if (wantsBold && wantsItalic && styleLower === "bold italic") score += 30;
+      if (candidateHeavy) score -= 80;
+      if (candidateCondensed) score -= 40;
+      if (score > bestScore) { best = entry.font; bestScore = score; }
     }
-    if (best !== null) return best;
-    try { return app.textFonts.getByName("ArialMT"); } catch (ignoredFallbackFont) {}
-    return null;
+    if (best === null) {
+      try { best = app.textFonts.getByName("ArialMT"); } catch (ignoredFallbackFont) {}
+    }
+    fontResolutionCache[cacheKey] = best;
+    return best;
   }
 
   function createText(atom, parent, stagingLayer, viewBox, scale, originLeft, originTop) {
@@ -490,16 +526,45 @@
     ];
   }
 
+  function collectExistingNames(container) {
+    var names = {};
+    var collections = [container.groupItems, container.pathItems, container.compoundPathItems];
+    try { collections.push(container.textFrames); } catch (ignoredTextCollection) {}
+    for (var c = 0; c < collections.length; c += 1) {
+      var col = collections[c];
+      for (var i = 0; i < col.length; i += 1) {
+        try {
+          var item = col[i];
+          if (item && item.name) names[item.name] = true;
+        } catch (ignoredItem) {}
+      }
+    }
+    return names;
+  }
+
+  function atomIsCompleteIndexed(existingNames, atom) {
+    if (existingNames[atom.objectName]) return true;
+    if (atom.kind === "text" || atom.kind === "image") return false;
+    if (atom.paintParts.length === 1) return false;
+    for (var paintIndex = 0; paintIndex < atom.paintParts.length; paintIndex += 1) {
+      if (!existingNames[paintItemName(atom, paintIndex)]) return false;
+    }
+    return true;
+  }
+
   function drawBatch() {
     var payload = readJson(config.batchJsonPath);
     var targetDocument = findDocument(config.targetDocumentName);
     var targetLayer = findTargetLayer(targetDocument);
     var rootGroup = ensureRootGroup(targetDocument, targetLayer, config.rootGroupName);
     var batchGroup = findNamedGroup(rootGroup, config.batchGroupName);
+    var existingNames = {};
     if (batchGroup === null) {
       batchGroup = rootGroup.groupItems.add();
       batchGroup.name = config.batchGroupName;
       batchGroup.zOrder(ZOrderMethod.BRINGTOFRONT);
+    } else {
+      existingNames = collectExistingNames(batchGroup);
     }
 
     var artboard = targetDocument.artboards[targetDocument.artboards.getActiveArtboardIndex()].artboardRect;
@@ -516,43 +581,54 @@
     var destinationHeight = sourceHeight * scale;
     var margin = Math.min(28, artboardWidth * 0.025);
     var origin = placementOrigin(config.placement, artboard, destinationWidth, destinationHeight, margin);
+    var perAtomRedraw = Boolean(config.perAtomRedraw) || Number(config.delayMs || 0) > 0;
     var createdCount = 0;
     var skippedCount = 0;
 
     for (var atomIndex = 0; atomIndex < payload.atoms.length; atomIndex += 1) {
       var atom = payload.atoms[atomIndex];
-      if (atomIsComplete(batchGroup, atom)) {
+      if (atomIsCompleteIndexed(existingNames, atom)) {
         skippedCount += 1;
         continue;
       }
       var createdItems = [];
+      var createdNames = [];
       try {
         if (atom.kind === "text") {
           var createdText = createText(atom, batchGroup, targetLayer, viewBox, scale, origin[0], origin[1]);
           createdText.name = atom.objectName;
           createdItems.push(createdText);
+          createdNames.push(atom.objectName);
         } else if (atom.kind === "image") {
           createdItems.push(createImage(atom, batchGroup, viewBox, scale, origin[0], origin[1]));
+          createdNames.push(atom.objectName);
         } else {
           for (var paintIndex = 0; paintIndex < atom.paintParts.length; paintIndex += 1) {
             var itemName = paintItemName(atom, paintIndex);
-            if (findNamedArtwork(batchGroup, itemName) !== null) continue;
+            if (existingNames[itemName]) continue;
             var createdItem = createPaint(atom, atom.paintParts[paintIndex], batchGroup, targetLayer, viewBox, scale, origin[0], origin[1]);
             createdItem.name = itemName;
             createdItems.push(createdItem);
+            createdNames.push(itemName);
           }
         }
+        for (var nameIndex = 0; nameIndex < createdNames.length; nameIndex += 1) {
+          existingNames[createdNames[nameIndex]] = true;
+        }
         createdCount += 1;
-        app.redraw();
-        // Long Illustrator 2026 sessions can retain native PathPoint proxies
-        // until ExtendScript performs a collection, eventually surfacing a
-        // PARM failure after many otherwise valid atoms. Collect periodically
-        // while preserving the same connection and source-order playback.
-        if ((atomIndex + 1) % 16 === 0) $.gc();
+        if (perAtomRedraw) {
+          app.redraw();
+        }
+        // Long Illustrator sessions can retain native PathPoint proxies until
+        // ExtendScript collects; run periodically while preserving one session.
+        if ((atomIndex + 1) % 32 === 0) $.gc();
         if (config.delayMs > 0) $.sleep(config.delayMs);
       } catch (error) {
         for (var cleanupIndex = createdItems.length - 1; cleanupIndex >= 0; cleanupIndex -= 1) {
           try { createdItems[cleanupIndex].remove(); } catch (cleanupError) {}
+        }
+        if (createdCount > 0 && !perAtomRedraw) {
+          try { app.redraw(); } catch (ignoredPartialRedraw) {}
         }
         return [
           "PARTIAL",
@@ -564,6 +640,9 @@
           "line=" + error.line
         ].join("|");
       }
+    }
+    if (createdCount > 0 && !perAtomRedraw) {
+      app.redraw();
     }
     return [
       "OK",

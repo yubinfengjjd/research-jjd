@@ -6,9 +6,9 @@
 
 禁止使用 Illustrator Image Trace、Potrace、OpenCV contour trace、位图描边、PNG/JPG SVG wrapper、内嵌整图 raster 或 clipping mask 伪装真矢量。允许依据场景清单在本地直接构建真实 SVG 几何。
 
-## 2. 完整参考与文字清单
+## 2. 完整参考量尺与文字清单
 
-保留 untouched reference。开始本地构建 Master SVG 前，识别并记录所有文字，至少包括：
+保留 untouched reference。开始本地构建 Master SVG 前，先运行纯本地确定性量尺脚本 `scripts/measure_reference_scaffold.py measure --image <参考图> --out reference-measurements.json [--spec schematic.yaml] [--overlay-out ruler-overlay.png]`，精确提取画布尺寸、各矩形/圆角面板与虚线影像位的像素级坐标与共线吸附网格、去噪中位数 Hex 色值（若附带 `schematic.yaml` 自动对齐回正漂移色板）、连接线端点及文字行框；脚本仅输出结构化 JSON 量尺，严禁任何轮廓转曲。在此基础上识别并记录所有文字，至少包括：
 
 - 原文与换行；
 - x/y、bbox、宽高和基线；
@@ -34,7 +34,7 @@
 
 ## 5. 本地路径 QA
 
-使用 `validate_vector_svg.py` 验证 SVG 完整、不裁切、比例和布局正确，包含真实 path/circle/ellipse/rect/polygon/polyline/line 等几何，无主要 `<image>`、base64 raster、空路径、非法坐标或大量异常碎片。特别核对箭头、箭尾、connector、框、节点网络和图例未缺失或移位。
+使用 `validate_vector_svg.py` 验证 SVG 完整、不裁切、比例和布局正确，包含真实 path/circle/ellipse/rect/polygon/polyline/line 等几何，无主要 `<image>`、base64 raster、空路径、非法坐标或大量异常碎片；并运行 `scripts/measure_reference_scaffold.py compare --reference <参考图> --svg <Master SVG> [--spec schematic.yaml]` 对账 1:1 分区框位置误差与色板 ΔE。特别核对箭头、箭尾、connector、框、节点网络和图例未缺失或移位。
 
 ## 6. 真实文字
 

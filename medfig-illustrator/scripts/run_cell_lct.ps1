@@ -33,6 +33,10 @@ param(
     # Keep the user's artboard even when placed text would drop below the
     # 8 pt floor. Default behaviour enlarges the active artboard before drawing.
     [switch]$NoArtboardResize,
+    # Force an Illustrator viewport redraw after every individual atom instead
+    # of redrawing once at the end of each 20-50 atom batch. Automatically
+    # enabled when -DelayMs is greater than 0.
+    [switch]$PerAtomRedraw,
     [switch]$QuietExistingGroups
 )
 
@@ -312,15 +316,16 @@ function Assert-CompleteArtwork([object]$illustrator, [string]$documentName) {
     }
     return null;
   }
-  function namedArtwork(container,name){
-    var group=namedGroup(container,name);if(group!==null){return group;}
-    var collections=[container.pathItems,container.compoundPathItems,container.textFrames];
+  function indexArtworkNames(container){
+    var names={};
+    var collections=[container.groupItems,container.pathItems,container.compoundPathItems,container.textFrames];
     for(var q=0;q<collections.length;q+=1){
-      for(var i=0;i<collections[q].length;i+=1){
-        try{var item=collections[q][i];if(item&&item.name===name){return item;}}catch(ignore){}
+      var col=collections[q];
+      for(var i=0;i<col.length;i+=1){
+        try{var item=col[i];if(item&&item.name){names[item.name]=true;}}catch(ignore){}
       }
     }
-    return null;
+    return names;
   }
   var doc=null;
   for(var d=0;d<app.documents.length;d+=1){if(app.documents[d].name===c.documentName){doc=app.documents[d];break;}}
@@ -331,8 +336,9 @@ function Assert-CompleteArtwork([object]$illustrator, [string]$documentName) {
   for(var b=0;b<c.batches.length;b+=1){
     var batch=namedGroup(root,c.batches[b].groupName);
     if(batch===null){missing+=c.batches[b].paintNames.length;continue;}
+    var present=indexArtworkNames(batch);
     for(var a=0;a<c.batches[b].paintNames.length;a+=1){
-      if(namedArtwork(batch,c.batches[b].paintNames[a])===null){missing+=1;}
+      if(!present[c.batches[b].paintNames[a]]){missing+=1;}
     }
   }
   var doc2=root.parent;while(doc2&&doc2.typename!=='Document'){doc2=doc2.parent;}
@@ -437,13 +443,13 @@ try {
             maxWidthFraction = $MaxWidthFraction
             maxHeightFraction = $MaxHeightFraction
             delayMs = $DelayMs
+            perAtomRedraw = [bool]($PerAtomRedraw.IsPresent -or $DelayMs -gt 0)
             targetLayerName = $TargetLayerName
         }
         $result = $null
         for ($sessionAttempt = 1; $sessionAttempt -le $InSessionRetryLimit; $sessionAttempt++) {
             $batchState.attempts = [int]$batchState.attempts + 1
             $batchState.last_error = $null
-            Save-State $state
             $result = Invoke-CachedRuntime $illustrator $configuration
             if ($result.StartsWith('OK|')) { break }
 

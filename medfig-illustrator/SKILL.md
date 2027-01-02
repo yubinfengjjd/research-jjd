@@ -7,7 +7,7 @@ description: Use when a scientific framework figure must be reconstructed as edi
 
 Use a local-first workflow:
 
-`reference analysis -> scene/text manifest -> local true-vector Master SVG -> layout guard -> one-time geometry cache -> persistent Illustrator playback -> native layout audit -> canonical single-artboard bundle export`
+`reference analysis + local scaffold measurement -> scene/text manifest -> local true-vector Master SVG -> fidelity self-check + layout guard -> one-time geometry cache -> persistent Illustrator playback -> native layout audit -> canonical single-artboard bundle export`
 
 Read [references/workflow.md](references/workflow.md), [references/illustrator-runtime.md](references/illustrator-runtime.md), and [references/layout-quality.md](references/layout-quality.md) before every Illustrator job. Read [references/workflow-spec.md](references/workflow-spec.md) when reconstructing from a raster reference.
 
@@ -21,12 +21,13 @@ Read [references/workflow.md](references/workflow.md), [references/illustrator-r
 
 ## Input routing
 
-1. Default to fully local reconstruction. Do not request an API key, check credits, upload the reference, or run `run_from_image.ps1` or `vectorize-xiaomiao.ps1` in local mode.
-2. Before drawing, create a scene manifest containing every visible text run and major non-text object's content, position, bounding box, styling, rotation, adjacency, z-index, and paint order.
-3. Build the complete composition locally as one Master SVG using editable SVG primitives and live `<text>` elements. Do not embed, wrap, trace, or hide the source raster. User-requested asset images are the only raster exception (see Opt-in raster panels).
-4. Validate the local SVG and run `scripts/run_cell_lct.ps1` directly.
-5. Use the optional Xiaomiao adapter only when the user explicitly asks for cloud vectorization; that opt-in path retains its credential and credit gates.
-6. When the user explicitly asks to embed original images (photos, scans, micrographs, project assets), follow **Opt-in raster panels** below. Never use this to embed, trace, or hide the reference itself.
+1. Default to fully local reconstruction. Do not request an API key, check credits, upload the reference, or run `run_from_image.ps1` or `vectorize-xiaomiao.ps1` in local mode. Run `scripts/check_illustrator_env.ps1` when verifying local Python/COM readiness without launching Illustrator.
+2. When reconstructing from a raster reference (including a signed-off draft from `medfig-schematic`), first run `scripts/measure_reference_scaffold.py measure --image <ref> --out reference-measurements.json [--spec schematic.yaml] [--overlay-out ruler-overlay.png]` to extract deterministic pixel-level box bboxes, collinear snapped grid guides, corner radii, border widths, denoised median hex colours (snapped to the canonical `schematic.yaml` palette when `--spec` is passed), connector endpoints, and text-line regions — strictly parametric JSON, never contour tracing.
+3. Create the scene manifest containing every visible text run and major non-text object's content, position, bounding box, styling, rotation, adjacency, z-index, and paint order grounded in `reference-measurements.json`.
+4. Build the complete composition locally as one Master SVG using editable SVG primitives and live `<text>` elements. Do not embed, wrap, trace, or hide the source raster. User-requested asset images are the only raster exception (see Opt-in raster panels).
+5. Validate the local SVG (`scripts/validate_vector_svg.py`), run `scripts/measure_reference_scaffold.py compare --reference <ref> --svg <master.svg> [--spec schematic.yaml] --report fidelity-report.json` to audit 1:1 geometry and palette fidelity, and run `scripts/run_cell_lct.ps1` directly (batch-end redraw by default; pass `-PerAtomRedraw` or `-DelayMs > 0` for per-atom animation).
+6. Use the optional Xiaomiao adapter only when the user explicitly asks for cloud vectorization; that opt-in path retains its credential and credit gates.
+7. When the user explicitly asks to embed original images (photos, scans, micrographs, project assets), follow **Opt-in raster panels** below. Never use this to embed, trace, or hide the reference itself.
 
 ## Opt-in raster panels
 

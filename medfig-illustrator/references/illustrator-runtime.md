@@ -6,8 +6,8 @@ The default local runtime uses Illustrator as a native path author from the immu
 
 1. Parse the validated Master SVG locally exactly once.
 2. Cache anchors, Bézier handles, closure, fill, stroke, text, paint order, and compound-path membership.
-3. Connect through the unversioned `Illustrator.Application` ProgID only after confirming Illustrator is already open.
-4. Create final native paths and live text in the visible target, one atomic object per redraw.
+3. Optionally run `scripts/check_illustrator_env.ps1` for a read-only, non-launching COM/Python preflight, then connect through the unversioned `Illustrator.Application` ProgID only after confirming Illustrator is already open.
+4. Create final native paths and live text in the visible target in exact Master SVG paint order. By default each 20–50 atom batch performs one viewport `app.redraw()` at batch completion (with single-pass DOM/font indexing for fast playback); pass `-PerAtomRedraw` or `-DelayMs > 0` to redraw after every individual atom when stroke-by-stroke animation is desired.
 
 No complete artwork is ever inserted, hidden, moved off-canvas, or later swapped in the target document.
 
@@ -24,7 +24,8 @@ Never reorder by semantic labels such as background, outline, fill, detail, or t
 
 ## Compatibility
 
-- Required for cached local playback: Illustrator 2020 / version 24.x or newer.
+- Required for cached local playback: Illustrator CC 2019 (23.x) / Illustrator 2020 (24.x) or newer. Live quality gates (`run_quality_gates.ps1 -IncludeIllustrator`) are verified on both CC 2019 (23.0.2) and Illustrator 2020 (24.2.3).
+- Python resolution order (`scripts/resolve_python.ps1`): explicit `$env:CELL_LCT_PYTHON` -> active `$env:VIRTUAL_ENV\Scripts\python.exe` -> verified `py.exe` launcher -> `python.exe` on `PATH` (each checked for Pillow + fontTools).
 - The unversioned COM ProgID attaches to the currently registered, already-open Illustrator installation; do not hard-code a yearly ProgID.
 - Illustrator 2020 does not reliably expose imported SVG child path points, so do not use the older import-and-snapshot direct runtime on version 24.x. Cached local playback does not depend on that import behavior.
 - Illustrator 2026 remains the preferred tested version for the optional import-based workflow.

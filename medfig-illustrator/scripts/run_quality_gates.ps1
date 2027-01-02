@@ -3,11 +3,15 @@
 [CmdletBinding()]
 param(
     [switch]$IncludeIllustrator,
+    [string]$TestsDir,
     [string]$OutputReport = (Join-Path ([IO.Path]::GetTempPath()) 'medfig-illustrator-quality-gates.json')
 )
 
 $ErrorActionPreference = 'Stop'
 $skillRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($TestsDir)) {
+    $TestsDir = Join-Path $skillRoot 'tests'
+}
 . (Join-Path $PSScriptRoot 'resolve_python.ps1')
 $python = Get-CellLctPython
 $stages = [ordered]@{}
@@ -46,25 +50,32 @@ $status = 'PASS'
 $failure = $null
 try {
     Invoke-QualityStage -Name 'python_layout' -Executable $python -Arguments (Get-CellLctPythonArguments @(
-        '-3', '-X', 'utf8', (Join-Path $skillRoot 'tests\test_layout_guard.py'), '-v'
+        '-3', '-X', 'utf8', (Join-Path $TestsDir 'test_layout_guard.py'), '-v'
     ))
     Invoke-QualityStage -Name 'python_canvas_text' -Executable $python -Arguments (Get-CellLctPythonArguments @(
-        '-3', '-X', 'utf8', (Join-Path $skillRoot 'tests\test_canvas_and_text.py'), '-v'
+        '-3', '-X', 'utf8', (Join-Path $TestsDir 'test_canvas_and_text.py'), '-v'
+    ))
+    Invoke-QualityStage -Name 'python_reference_scaffold' -Executable $python -Arguments (Get-CellLctPythonArguments @(
+        '-3', '-X', 'utf8', (Join-Path $TestsDir 'test_measure_reference_scaffold.py'), '-v'
     ))
     Invoke-QualityStage -Name 'skill_validation' -Executable $python -Arguments (Get-CellLctPythonArguments @(
         '-3', '-X', 'utf8',
         (Join-Path $PSScriptRoot 'validate_skill.py'),
         $skillRoot
     ))
+    $envCheckArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'check_illustrator_env.ps1'))
+    if ($IncludeIllustrator) { $envCheckArgs += '-RequireRunning' }
+    Invoke-QualityStage -Name 'env_preflight' -Executable 'powershell.exe' -Arguments $envCheckArgs
+
     if ($IncludeIllustrator) {
         Invoke-QualityStage -Name 'illustrator_layout' -Executable 'powershell.exe' -Arguments @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $skillRoot 'tests\test_illustrator_layout.ps1')
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $TestsDir 'test_illustrator_layout.ps1')
         )
         Invoke-QualityStage -Name 'canonical_bundle' -Executable 'powershell.exe' -Arguments @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $skillRoot 'tests\test_canonical_bundle.ps1')
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $TestsDir 'test_canonical_bundle.ps1')
         )
         Invoke-QualityStage -Name 'artboard_resize' -Executable 'powershell.exe' -Arguments @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $skillRoot 'tests\test_artboard_resize.ps1')
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $TestsDir 'test_artboard_resize.ps1')
         )
     }
 }

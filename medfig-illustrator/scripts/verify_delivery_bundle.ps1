@@ -45,20 +45,88 @@ $svgGlyphNodes = @($svg.SelectNodes("//*[local-name()='font' or local-name()='gl
 if ($svgGlyphNodes.Count -gt 0) { $issues.Add("SVG_EMBEDS_GLYPH_OUTLINES:$($svgGlyphNodes.Count)") }
 
 Add-Type -AssemblyName System.Drawing
-$bitmap = [Drawing.Bitmap]::FromFile($pngFile)
-try {
-    $pngWidth = [int]$bitmap.Width
-    $pngHeight = [int]$bitmap.Height
-    $nonWhite = $false
-    for ($x = 0; $x -lt $pngWidth -and -not $nonWhite; $x += 2) {
-        for ($y = 0; $y -lt $pngHeight; $y += 2) {
-            $pixel = $bitmap.GetPixel($x, $y)
-            if ($pixel.R -lt 250 -or $pixel.G -lt 250 -or $pixel.B -lt 250) { $nonWhite = $true; break }
+if (-not ([Management.Automation.PSTypeName]'MedfigFastBitmapAudit').Type) {
+    Add-Type -ReferencedAssemblies 'System.Drawing' -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+public static class MedfigFastBitmapAudit {
+    public static int[] InspectNonWhite(string pngPath, int step) {
+        using (Bitmap raw = (Bitmap)Image.FromFile(pngPath)) {
+            int w = raw.Width, h = raw.Height;
+            using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+                using (Graphics g = Graphics.FromImage(bmp)) { g.DrawImageUnscaled(raw, 0, 0); }
+                BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try {
+                    int stride = data.Stride;
+                    byte[] bytes = new byte[stride * h];
+                    Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+                    int nonWhite = 0;
+                    for (int y = 0; y < h && nonWhite == 0; y += step) {
+                        int row = y * stride;
+                        for (int x = 0; x < w; x += step) {
+                            int idx = row + x * 4;
+                            if (bytes[idx] < 250 || bytes[idx + 1] < 250 || bytes[idx + 2] < 250) {
+                                nonWhite = 1;
+                                break;
+                            }
+                        }
+                    }
+                    return new int[] { w, h, nonWhite };
+                } finally {
+                    bmp.UnlockBits(data);
+                }
+            }
         }
     }
-    if (-not $nonWhite) { $issues.Add('PNG_IS_BLANK') }
+
+    public static double CompareMeanAbsDiff(string pathA, string pathB, int step) {
+        using (Bitmap rawA = (Bitmap)Image.FromFile(pathA))
+        using (Bitmap rawB = (Bitmap)Image.FromFile(pathB)) {
+            if (rawA.Width != rawB.Width || rawA.Height != rawB.Height) return -1.0;
+            int w = rawA.Width, h = rawA.Height;
+            using (Bitmap a = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            using (Bitmap b = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+                using (Graphics gA = Graphics.FromImage(a)) { gA.DrawImageUnscaled(rawA, 0, 0); }
+                using (Graphics gB = Graphics.FromImage(b)) { gB.DrawImageUnscaled(rawB, 0, 0); }
+                BitmapData dA = a.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                BitmapData dB = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try {
+                    int stride = dA.Stride;
+                    byte[] bA = new byte[stride * h];
+                    byte[] bB = new byte[stride * h];
+                    Marshal.Copy(dA.Scan0, bA, 0, bA.Length);
+                    Marshal.Copy(dB.Scan0, bB, 0, bB.Length);
+                    long diff = 0;
+                    long samples = 0;
+                    for (int y = 0; y < h; y += step) {
+                        int row = y * stride;
+                        for (int x = 0; x < w; x += step) {
+                            int idx = row + x * 4;
+                            diff += Math.Abs((int)bA[idx] - (int)bB[idx]);
+                            diff += Math.Abs((int)bA[idx + 1] - (int)bB[idx + 1]);
+                            diff += Math.Abs((int)bA[idx + 2] - (int)bB[idx + 2]);
+                            samples += 3;
+                        }
+                    }
+                    return samples > 0 ? ((double)diff / (double)samples) : 255.0;
+                } finally {
+                    a.UnlockBits(dA);
+                    b.UnlockBits(dB);
+                }
+            }
+        }
+    }
 }
-finally { $bitmap.Dispose() }
+'@
+}
+
+$pngCheck = [MedfigFastBitmapAudit]::InspectNonWhite($pngFile, 2)
+$pngWidth = [int]$pngCheck[0]
+$pngHeight = [int]$pngCheck[1]
+if ([int]$pngCheck[2] -eq 0) { $issues.Add('PNG_IS_BLANK') }
 
 $originalDocument = $Illustrator.ActiveDocument
 $openedDocument = $null
@@ -123,31 +191,12 @@ try {
 "@)
     if ($renderResult -ne 'OK' -or -not (Test-Path -LiteralPath $svgRenderPath -PathType Leaf)) { $issues.Add('SVG_RENDER_FAILED') }
     else {
-        $referenceBitmap = [Drawing.Bitmap]::FromFile($pngFile)
-        $renderedBitmap = [Drawing.Bitmap]::FromFile($svgRenderPath)
-        try {
-            if ($referenceBitmap.Width -ne $renderedBitmap.Width -or $referenceBitmap.Height -ne $renderedBitmap.Height) {
-                $issues.Add('SVG_RENDER_CANVAS_MISMATCH')
-            } else {
-                [double]$differenceSum = 0.0
-                [long]$sampleCount = 0
-                for ($x = 0; $x -lt $referenceBitmap.Width; $x += 2) {
-                    for ($y = 0; $y -lt $referenceBitmap.Height; $y += 2) {
-                        $first = $referenceBitmap.GetPixel($x, $y)
-                        $second = $renderedBitmap.GetPixel($x, $y)
-                        $differenceSum += [Math]::Abs([int]$first.R - [int]$second.R)
-                        $differenceSum += [Math]::Abs([int]$first.G - [int]$second.G)
-                        $differenceSum += [Math]::Abs([int]$first.B - [int]$second.B)
-                        $sampleCount += 3
-                    }
-                }
-                $svgRenderMeanDifference = if ($sampleCount -gt 0) { $differenceSum / $sampleCount } else { 255.0 }
-                if ($svgRenderMeanDifference -gt 3.0) { $issues.Add("SVG_RENDER_DIFFERENCE:$svgRenderMeanDifference") }
-            }
-        }
-        finally {
-            $referenceBitmap.Dispose()
-            $renderedBitmap.Dispose()
+        $diff = [MedfigFastBitmapAudit]::CompareMeanAbsDiff($pngFile, $svgRenderPath, 2)
+        if ($diff -lt 0.0) {
+            $issues.Add('SVG_RENDER_CANVAS_MISMATCH')
+        } else {
+            $svgRenderMeanDifference = $diff
+            if ($svgRenderMeanDifference -gt 3.0) { $issues.Add("SVG_RENDER_DIFFERENCE:$svgRenderMeanDifference") }
         }
     }
 }
