@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -81,7 +82,7 @@ PRESET_CREDENTIALED_SOURCE_IDS = frozenset({
     "SEER",
 })
 
-DEFAULT_MEDDATA_HUB = Path(r"D:\Users\admin\MedData_Database")
+DEFAULT_MEDDATA_HUB = Path(os.environ.get("MEDDATA_HUB_ROOT") or (Path.home() / "MedData_Database"))
 
 
 def _parse_dataset_card(card_path: Path) -> dict[str, Any]:

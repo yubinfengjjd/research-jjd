@@ -6,7 +6,7 @@
 - Describe source datasets, authoritative registry mapping coverage (MONDO/ICD-11/HPO/RxNorm/LOINC/NCT/InChIKey), and evidence tiers (`tier1_rct`, `tier2_cohort`, `tier3_case_report`, etc.).
 
 ## 2. Censoring, Missingness & Unit / Baseline Drift
-- Quantify follow-up censoring rate, key laboratory/clinical unit discrepancies, temporal baseline shifts, and overlap checks against `D:\Users\admin\MedData_Database\REGISTRY.json`.
+- Quantify follow-up censoring rate, key laboratory/clinical unit discrepancies, temporal baseline shifts, and overlap checks against `<MEDDATA_HUB_ROOT>\REGISTRY.json`.
 
 ## 3. False-Positive Contamination & Exact Span Quarantine Audit
 - Summarize ungrounded/hallucinated records isolated in `quarantine/unverified_quarantine.jsonl` and permanent errata recorded in `errata_tombstones.tsv`.
