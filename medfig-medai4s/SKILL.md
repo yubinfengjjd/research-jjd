@@ -35,25 +35,25 @@ Build publication-grade medical AI4S figures (*Nature / Nature Medicine / Cell /
    research-python.cmd medfig-medai4s/scripts/jit_benchmark_hunt.py `
      --query "calibration decision curve external validation" `
      --perspective "calibration-dca-gating" `
-     --out "D:\Users\admin\GitHub\research-wiki-env\tmp\study_viz_refs" `
+     --out "D:\scratch\study_viz_refs" `
      --max-figures 3
    research-python.cmd medfig-medai4s/scripts/extract_journal_palette.py `
-     --image "D:\Users\admin\GitHub\research-wiki-env\tmp\study_viz_refs\ref_01.png" `
-     --out "D:\Users\admin\GitHub\research-wiki-env\tmp\study_viz_refs\custom_palette.json"
+     --image "D:\scratch\study_viz_refs\ref_01.png" `
+     --out "D:\scratch\study_viz_refs\custom_palette.json"
    ```
 2. **Closed-Field Spec Gate (`scripts/check_composite_spec.py`)**:
    Validate the structured `composite_spec.yaml` before coding (enforcing Hero Composite Anchor + Focused Single balance, data-granularity honesty, `ΔE00 >= 12` / anti-neon color gates, `dpi >= 600`, `vector_pdf: true`):
    ```powershell
    research-python.cmd medfig-medai4s/scripts/check_composite_spec.py `
-     --spec "D:\Users\admin\GitHub\research-wiki-env\tmp\study_viz_refs\fig2_spec.yaml" `
-     --out-receipt "D:\Users\admin\GitHub\research-wiki-env\tmp\study_viz_refs\fig2_spec_receipt.json"
+     --spec "D:\scratch\study_viz_refs\fig2_spec.yaml" `
+     --out-receipt "D:\scratch\study_viz_refs\fig2_spec_receipt.json"
    ```
 3. **First-Draft Visual Proof Gallery & Direct Approval**:
    Render standalone R/Python vector panels from frozen study tables, compose via `compose_vector_figure.py` at `600 DPI`, inspect `contact_sheet.png` at 1:1 resolution, and present a **Side-by-Side Gallery (`2026 Benchmark Original` vs `Our First-Draft Figure`)** directly to the owner for rapid visual sign-off instead of long prose spec tables:
    ```powershell
    research-python.cmd medfig-medai4s/scripts/compose_vector_figure.py `
-     --manifest "D:\Users\admin\GitHub\research-wiki-env\tmp\study_viz_refs\fig2_manifest.json" `
-     --out-dir "D:\Users\admin\GitHub\research-wiki-env\tmp\study_viz_refs\out_fig2" `
+     --manifest "D:\scratch\study_viz_refs\fig2_manifest.json" `
+     --out-dir "D:\scratch\study_viz_refs\out_fig2" `
      --dpi 600 --contact-cols 2
    ```
 

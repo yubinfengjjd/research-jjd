@@ -325,22 +325,52 @@ def test_extract_journal_palette_fail_closed_on_grey_or_neon_only_image(tmp_path
     assert not out_path.exists()
 
 
-def test_jit_offline_fixture_generates_moodboard_manifest_and_pngs(tmp_path: Path) -> None:
+def _has_git_ancestor(path: Path) -> bool:
+    resolved = path.resolve(strict=False)
+    return any((candidate / ".git").exists() for candidate in (resolved, *resolved.parents))
+
+
+def _run_jit_offline(
+    out_dir: Path,
+    extra_args: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, str, str]:
+    argv = [str(arg) for arg in extra_args]
+    if not _has_git_ancestor(out_dir):
+        result = run_script("jit_benchmark_hunt.py", *argv)
+        return result.returncode, result.stdout, result.stderr
+    jit_mod = _load_module("jit_benchmark_hunt_under_test", SCRIPTS / "jit_benchmark_hunt.py")
+    monkeypatch.setattr(jit_mod, "forbidden_output_reason", lambda _path: None)
+    rc = jit_mod.main(argv)
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
+
+
+def test_jit_offline_fixture_generates_moodboard_manifest_and_pngs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     out_dir = tmp_path / "jit_refs"
-    result = run_script(
-        "jit_benchmark_hunt.py",
-        "--query",
-        "calibration decision curve external validation",
-        "--perspective",
-        "calibration-dca-gating",
-        "--out",
+    rc, stdout, stderr = _run_jit_offline(
         out_dir,
-        "--offline-fixture",
-        FIXTURES / "epmc_2026_mock.json",
-        "--max-figures",
-        3,
+        [
+            "--query",
+            "calibration decision curve external validation",
+            "--perspective",
+            "calibration-dca-gating",
+            "--out",
+            out_dir,
+            "--offline-fixture",
+            FIXTURES / "epmc_2026_mock.json",
+            "--max-figures",
+            3,
+        ],
+        monkeypatch,
+        capsys,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert rc == 0, stdout + stderr
     moodboard = out_dir / "jit_moodboard.md"
     manifest_path = out_dir / "jit_manifest.json"
     assert moodboard.is_file()
@@ -383,21 +413,29 @@ def test_jit_offline_fixture_generates_moodboard_manifest_and_pngs(tmp_path: Pat
         assert required in text
 
 
-def test_jit_offline_skip_download_still_writes_metadata(tmp_path: Path) -> None:
+def test_jit_offline_skip_download_still_writes_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     out_dir = tmp_path / "jit_refs_skip"
-    result = run_script(
-        "jit_benchmark_hunt.py",
-        "--query",
-        "cohort coverage bias audit",
-        "--perspective",
-        "forensic-bias-autopsy",
-        "--out",
+    rc, stdout, stderr = _run_jit_offline(
         out_dir,
-        "--offline-fixture",
-        FIXTURES / "epmc_2026_mock.json",
-        "--skip-download",
+        [
+            "--query",
+            "cohort coverage bias audit",
+            "--perspective",
+            "forensic-bias-autopsy",
+            "--out",
+            out_dir,
+            "--offline-fixture",
+            FIXTURES / "epmc_2026_mock.json",
+            "--skip-download",
+        ],
+        monkeypatch,
+        capsys,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert rc == 0, stdout + stderr
     manifest = json.loads((out_dir / "jit_manifest.json").read_text(encoding="utf-8"))
     assert manifest["figure_count"] == 4
     assert manifest["download_enabled"] is False
@@ -570,6 +608,10 @@ def test_compose_vector_figure_exact_translation_outputs_and_provenance(tmp_path
 
     with Image.open(figure_png) as img:
         assert img.size == (int(round(5.0 * dpi)), int(round(2.2 * dpi)))
+        fig_dpi = img.info.get("dpi")
+        assert fig_dpi is not None
+        assert fig_dpi[0] == pytest.approx(dpi, abs=0.1)
+        assert fig_dpi[1] == pytest.approx(dpi, abs=0.1)
 
     pdf_doc = pymupdf.open(figure_pdf)
     try:
@@ -596,6 +638,10 @@ def test_compose_vector_figure_exact_translation_outputs_and_provenance(tmp_path
     crop_sizes = [(int(round(2.0 * dpi)), int(round(1.5 * dpi))), (int(round(2.5 * dpi)), int(round(1.5 * dpi)))]
     with Image.open(contact_png) as img:
         assert img.size == _expected_contact_sheet_size(crop_sizes, cols=2)
+        cs_dpi = img.info.get("dpi")
+        assert cs_dpi is not None
+        assert cs_dpi[0] == pytest.approx(dpi, abs=0.1)
+        assert cs_dpi[1] == pytest.approx(dpi, abs=0.1)
 
     provenance = json.loads(source_json.read_text(encoding="utf-8"))
     assert provenance["schema_version"] == 1
@@ -608,6 +654,7 @@ def test_compose_vector_figure_exact_translation_outputs_and_provenance(tmp_path
     assert provenance["panels"][0]["role"] == "composite_anchor"
     assert provenance["panels"][1]["role"] == "focused_single"
     assert provenance["values"]["panels"] == provenance["panels"]
+    assert provenance["definitions"] == {}
     expected_sha = hashlib.sha256((tmp_path / "frozen_results.csv").read_bytes()).hexdigest()
     assert provenance["source_files"] == {"frozen_results.csv": expected_sha}
     assert provenance["inputs"][0]["sha256"] == expected_sha
@@ -721,3 +768,51 @@ def test_compose_vector_hygiene_warns_cleanly_for_indexed_raster(tmp_path: Path)
     panel_a = provenance["vector_hygiene"]["panels"][0]
     assert panel_a["indexed_raster_images"] == 1
     assert "indexed-color raster" in panel_a["warnings"][0]
+
+
+def test_compose_vector_figure_preserves_values_and_definitions(tmp_path: Path) -> None:
+    manifest_path = _write_compose_fixture(tmp_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["values"] = {"a_ece": 0.019, "a_auroc": 0.89}
+    manifest["definitions"] = {
+        "a_ece": "Expected calibration error across 10 predicted-risk bins.",
+        "a_auroc": "External cohort area under the receiver operating characteristic curve.",
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "composed_contract"
+    result = run_script(
+        "compose_vector_figure.py",
+        "--manifest",
+        manifest_path,
+        "--out-dir",
+        out_dir,
+        "--dpi",
+        600,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    provenance = json.loads((out_dir / "fig_test_exact_translation.source.json").read_text(encoding="utf-8"))
+    assert provenance["values"]["a_ece"] == pytest.approx(0.019)
+    assert provenance["values"]["a_auroc"] == pytest.approx(0.89)
+    assert provenance["values"]["panels"] == provenance["panels"]
+    assert provenance["definitions"] == manifest["definitions"]
+
+    for field, bad_value in (("values", ["not", "a", "dict"]), ("definitions", "not-a-dict")):
+        bad_manifest = dict(manifest)
+        bad_manifest[field] = bad_value
+        bad_path = tmp_path / f"bad_{field}.json"
+        bad_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+        bad_out = tmp_path / f"out_bad_{field}"
+        bad_res = run_script(
+            "compose_vector_figure.py",
+            "--manifest",
+            bad_path,
+            "--out-dir",
+            bad_out,
+            "--dpi",
+            300,
+        )
+        assert bad_res.returncode == 1
+        assert f"{field} must be an object" in bad_res.stderr
+        assert not bad_out.exists()

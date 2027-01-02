@@ -143,6 +143,13 @@ def _validate_manifest(manifest: dict[str, Any], manifest_path: Path) -> dict[st
             }
         )
 
+    values_raw = manifest.get("values")
+    if values_raw is not None and not isinstance(values_raw, dict):
+        raise ValueError("values must be an object when provided")
+    definitions_raw = manifest.get("definitions")
+    if definitions_raw is not None and not isinstance(definitions_raw, dict):
+        raise ValueError("definitions must be an object when provided")
+
     return {
         "figure_id": figure_id,
         "canvas_in": {"width": float(width_in), "height": float(height_in)},
@@ -150,6 +157,8 @@ def _validate_manifest(manifest: dict[str, Any], manifest_path: Path) -> dict[st
         "panel_letter_bold": panel_letter_bold,
         "panel_letter_color": panel_letter_color,
         "panel_letter_rgb": letter_rgb,
+        "values": dict(values_raw) if values_raw is not None else {},
+        "definitions": dict(definitions_raw) if definitions_raw is not None else {},
         "panels": panels,
     }
 
@@ -349,7 +358,7 @@ def _render_contact_sheet(
 
     for idx, tile in enumerate(tiles):
         sheet.paste(tile, (x_offsets[idx % cols], y_offsets[idx // cols]))
-    sheet.save(out_path, format="PNG")
+    sheet.save(out_path, format="PNG", dpi=(int(dpi), int(dpi)))
     base.close()
 
 
@@ -487,6 +496,8 @@ def compose(manifest_path: Path, out_dir: Path, dpi: int, contact_cols: int) -> 
     panels_dir.mkdir(parents=True, exist_ok=True)
 
     out_doc.save(pdf_path, deflate=True)
+    if hasattr(pixmap, "set_dpi"):
+        pixmap.set_dpi(int(dpi), int(dpi))
     pixmap.save(png_path)
     _copy_exact(pdf_path, named_pdf_path)
     _copy_exact(png_path, named_png_path)
@@ -556,6 +567,8 @@ def compose(manifest_path: Path, out_dir: Path, dpi: int, contact_cols: int) -> 
     bboxes_path.write_text(json.dumps(bbox_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     _render_contact_sheet(png_path, contact_path, loaded, dpi, contact_cols)
 
+    merged_values = dict(config["values"])
+    merged_values["panels"] = values_panels
     hygiene_status = "warn" if hygiene_warning_count else "pass"
     qa_status = "passed" if hygiene_status == "pass" else "passed_with_warnings"
     source_doc: dict[str, Any] = {
@@ -567,7 +580,8 @@ def compose(manifest_path: Path, out_dir: Path, dpi: int, contact_cols: int) -> 
         "dpi": dpi,
         "canvas_in": config["canvas_in"],
         "panels": values_panels,
-        "values": {"panels": values_panels},
+        "values": merged_values,
+        "definitions": dict(config["definitions"]),
         "inputs": [],
         "transforms": [
             "atomic vector panel PDFs imposed at exact 1.000000 translation with PyMuPDF show_pdf_page; zero rescaling"
