@@ -26,6 +26,7 @@ This skill governs **`Playbook-MedAI4S`** (`MedData-Lead`) end-to-end with deter
 9. **Manual Zenodo Release Bundle (`D012`) & Optional Track-P Static Portal (`ACC-08`)**:
    - `package-release` generates `<study_id>_release.zip`, `RELEASE_MANIFEST.json` (all SHA-256), and `MANUAL_RELEASE_CHECKLIST.md` while fail-closed blocking any stored Zenodo token/password; `[ZENODO_DOI_PENDING]` is allowed until Owner uploads manually.
    - Optional Track-P: `scripts/build_static_portal.py build` compiles frozen `Lane 1` table into `portal_dist/` and `verify` fails non-zero if even 1 row/cell is altered.
+10. **Stage 5 Visualization Handoff (`e2338`)**: After `finalize`, hand off frozen canonical tables, `blind_qc_report.json`, and `report.json` to `Viz-Director` using the **`medfig-medai4s`** design system skill (live top-journal benchmarks + 4 publication palette tokens + 6 composable atomic blocks, plus optional HQ local Adobe Illustrator 2020 / edge CC 2019 refinement for Fig 1); `jjd-wiki` domain `med-data-ai4s` stores verified analytical methods and post-project `rwiki.cmd dream` assets.
 
 ## Standard CLI Sequence
 

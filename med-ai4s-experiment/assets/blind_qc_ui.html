@@ -3,19 +3,1572 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light" />
   <title>MedData Blind QC Workbench</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --ink: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --line: #cbd5e1;
+      --line-soft: #e2e8f0;
+      --indigo: #4338ca;
+      --indigo-strong: #3730a3;
+      --indigo-soft: #e0e7ff;
+      --green: #15803d;
+      --green-soft: #dcfce7;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --red: #b91c1c;
+      --red-soft: #fee2e2;
+      --violet: #6d28d9;
+      --violet-soft: #ede9fe;
+      --shadow: 0 16px 40px rgba(15, 23, 42, 0.08);
+      --radius: 16px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      min-height: 100%;
+      background: var(--bg);
+    }
+
+    body {
+      min-height: 100%;
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at top left, rgba(224, 231, 255, 0.88), transparent 34rem),
+        linear-gradient(180deg, #ffffff 0%, var(--bg) 22rem);
+      font-size: 15px;
+      line-height: 1.5;
+    }
+
+    button,
+    input,
+    textarea {
+      font: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible {
+      outline: 3px solid rgba(67, 56, 202, 0.28);
+      outline-offset: 2px;
+    }
+
+    .app-shell {
+      width: min(1600px, 100%);
+      min-height: 100vh;
+      margin: 0 auto;
+      padding: 24px;
+    }
+
+    .topbar {
+      display: grid;
+      grid-template-columns: minmax(280px, 1.35fr) minmax(360px, 1fr);
+      gap: 24px;
+      align-items: stretch;
+      padding: 24px;
+      border: 1px solid var(--line-soft);
+      border-radius: 22px;
+      background: rgba(255, 255, 255, 0.92);
+      box-shadow: var(--shadow);
+    }
+
+    .eyebrow {
+      margin-bottom: 8px;
+      color: var(--indigo);
+      font-size: 0.74rem;
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    h1,
+    h2,
+    h3,
+    p {
+      margin-top: 0;
+    }
+
+    h1 {
+      margin-bottom: 10px;
+      font-size: clamp(1.65rem, 2.7vw, 2.45rem);
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+    }
+
+    h2 {
+      margin-bottom: 0;
+      font-size: 1.02rem;
+      letter-spacing: -0.015em;
+    }
+
+    h3 {
+      margin-bottom: 8px;
+      font-size: 0.9rem;
+    }
+
+    .study-line {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      color: var(--muted);
+    }
+
+    .study-id-value,
+    code.inline-code {
+      display: inline-flex;
+      align-items: center;
+      max-width: 100%;
+      padding: 3px 8px;
+      border: 1px solid var(--line-soft);
+      border-radius: 8px;
+      background: var(--surface-soft);
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.82em;
+      overflow-wrap: anywhere;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 28px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 800;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .badge.single {
+      border: 1px solid #a5b4fc;
+      background: var(--indigo-soft);
+      color: var(--indigo-strong);
+    }
+
+    .badge.dual {
+      border: 1px solid #86efac;
+      background: var(--green-soft);
+      color: #166534;
+    }
+
+    .header-controls {
+      display: grid;
+      gap: 16px;
+      align-content: center;
+    }
+
+    .reviewer-row {
+      display: grid;
+      grid-template-columns: minmax(170px, 1fr) minmax(180px, 1.3fr);
+      gap: 16px;
+      align-items: end;
+    }
+
+    .field-label {
+      display: grid;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 0.82rem;
+      font-weight: 750;
+    }
+
+    input[type="text"],
+    textarea {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #ffffff;
+      color: var(--ink);
+    }
+
+    input[type="text"] {
+      min-height: 40px;
+      padding: 8px 11px;
+    }
+
+    textarea {
+      min-height: 72px;
+      padding: 10px 12px;
+      resize: vertical;
+    }
+
+    .progress-block {
+      display: grid;
+      gap: 7px;
+    }
+
+    .progress-meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--muted);
+      font-size: 0.83rem;
+      font-weight: 750;
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 12px;
+      overflow: hidden;
+      border: 1px solid var(--line-soft);
+      border-radius: 999px;
+      background: #e2e8f0;
+    }
+
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, var(--indigo), #2563eb);
+      transition: width 180ms ease;
+    }
+
+    .filter-toggle {
+      display: inline-flex;
+      width: fit-content;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface-soft);
+    }
+
+    .filter-toggle button {
+      min-height: 38px;
+      padding: 7px 13px;
+      border: 0;
+      border-right: 1px solid var(--line);
+      background: transparent;
+      color: var(--muted);
+      font-weight: 800;
+    }
+
+    .filter-toggle button:last-child {
+      border-right: 0;
+    }
+
+    .filter-toggle button.active {
+      background: var(--indigo);
+      color: #ffffff;
+    }
+
+    .dual-mode-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin: 18px 0;
+      padding: 14px;
+      border: 1px solid var(--line-soft);
+      border-radius: 18px;
+      background: rgba(255, 255, 255, 0.9);
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.06);
+    }
+
+    .toolbar-title {
+      margin-right: 4px;
+      color: var(--muted);
+      font-size: 0.82rem;
+      font-weight: 900;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .button,
+    .verdict-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 40px;
+      padding: 8px 13px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: #ffffff;
+      color: var(--ink);
+      font-weight: 800;
+      text-decoration: none;
+      transition: transform 120ms ease, border-color 120ms ease, background 120ms ease;
+    }
+
+    .button:hover,
+    .verdict-button:hover {
+      transform: translateY(-1px);
+      border-color: #94a3b8;
+      background: var(--surface-soft);
+    }
+
+    .button.primary {
+      border-color: var(--indigo);
+      background: var(--indigo);
+      color: #ffffff;
+    }
+
+    .button.primary:hover {
+      border-color: var(--indigo-strong);
+      background: var(--indigo-strong);
+    }
+
+    .button.not-ready {
+      border-color: #f59e0b;
+      background: #fffbeb;
+      color: #92400e;
+    }
+
+    .button[disabled] {
+      cursor: not-allowed;
+      opacity: 0.55;
+      transform: none;
+    }
+
+    .toolbar-status {
+      flex: 1 1 260px;
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 310px minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    .sidebar,
+    .card {
+      border: 1px solid var(--line-soft);
+      border-radius: var(--radius);
+      background: rgba(255, 255, 255, 0.94);
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.055);
+    }
+
+    .sidebar {
+      position: sticky;
+      top: 18px;
+      max-height: calc(100vh - 36px);
+      overflow: hidden;
+    }
+
+    .sidebar-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      padding: 16px 16px 10px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .sidebar-count {
+      color: var(--subtle);
+      font-size: 0.8rem;
+      font-weight: 800;
+    }
+
+    .stratum-summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .stratum-pill {
+      padding: 3px 7px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-weight: 800;
+    }
+
+    .item-list {
+      max-height: calc(100vh - 176px);
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    .item-row {
+      display: grid;
+      grid-template-columns: minmax(72px, auto) 1fr auto;
+      gap: 8px;
+      align-items: center;
+      width: 100%;
+      margin-bottom: 6px;
+      padding: 10px;
+      border: 1px solid transparent;
+      border-radius: 12px;
+      background: transparent;
+      color: var(--ink);
+      text-align: left;
+    }
+
+    .item-row:hover {
+      background: var(--surface-soft);
+    }
+
+    .item-row.selected {
+      border-color: #818cf8;
+      background: var(--indigo-soft);
+    }
+
+    .item-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.82rem;
+      font-weight: 900;
+    }
+
+    .item-stratum {
+      overflow: hidden;
+      color: var(--subtle);
+      font-size: 0.75rem;
+      font-weight: 750;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--subtle);
+      font-size: 0.7rem;
+      font-weight: 850;
+      white-space: nowrap;
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #94a3b8;
+      box-shadow: 0 0 0 3px rgba(148, 163, 184, 0.16);
+    }
+
+    .status-dot.exact_correct {
+      background: var(--green);
+      box-shadow: 0 0 0 3px rgba(21, 128, 61, 0.14);
+    }
+
+    .status-dot.minor_boundary_issue {
+      background: #d97706;
+      box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.14);
+    }
+
+    .status-dot.curation_error {
+      background: var(--red);
+      box-shadow: 0 0 0 3px rgba(185, 28, 28, 0.14);
+    }
+
+    .status-dot.source_ambiguous {
+      background: var(--violet);
+      box-shadow: 0 0 0 3px rgba(109, 40, 217, 0.14);
+    }
+
+    .workspace {
+      display: grid;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .notice {
+      min-height: 42px;
+      padding: 10px 13px;
+      border: 1px solid var(--line-soft);
+      border-radius: 13px;
+      background: rgba(255, 255, 255, 0.9);
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .notice.ok {
+      border-color: #86efac;
+      background: #f0fdf4;
+      color: #166534;
+    }
+
+    .notice.warn {
+      border-color: #fbbf24;
+      background: #fffbeb;
+      color: #92400e;
+    }
+
+    .notice.error {
+      border-color: #fca5a5;
+      background: #fef2f2;
+      color: #991b1b;
+    }
+
+    .comparison-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    .card {
+      min-width: 0;
+      padding: 18px;
+    }
+
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 15px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .metadata-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 11px 14px;
+      margin: 0 0 16px;
+    }
+
+    .metadata-field {
+      min-width: 0;
+      padding: 9px;
+      border-radius: 10px;
+      background: var(--surface-soft);
+    }
+
+    .metadata-field dt {
+      margin-bottom: 3px;
+      color: var(--subtle);
+      font-size: 0.71rem;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .metadata-field dd {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.82rem;
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+
+    .claim-box {
+      margin: 0;
+      padding: 13px;
+      border-left: 4px solid var(--indigo);
+      border-radius: 10px;
+      background: #eef2ff;
+      color: #1e1b4b;
+      font-weight: 650;
+      overflow-wrap: anywhere;
+    }
+
+    .span-scroll {
+      max-height: 430px;
+      overflow: auto;
+      padding: 18px;
+      border: 1px solid #fde68a;
+      border-radius: 13px;
+      background: #fffbeb;
+    }
+
+    .exact-span-mark {
+      display: block;
+      padding: 0;
+      background: linear-gradient(180deg, rgba(254, 240, 138, 0.38), rgba(253, 230, 138, 0.74));
+      color: #422006;
+      font-family: ui-serif, Georgia, Cambria, "Times New Roman", serif;
+      font-size: 1.03rem;
+      line-height: 1.72;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .verification-hint {
+      margin: 12px 0 0;
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    .verdict-card {
+      padding-bottom: 16px;
+    }
+
+    .verdict-layout {
+      display: grid;
+      grid-template-columns: minmax(280px, 1.2fr) minmax(260px, 0.8fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    .verdict-buttons {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .verdict-button {
+      min-height: 64px;
+      justify-content: flex-start;
+      padding: 11px 12px;
+      text-align: left;
+    }
+
+    .verdict-button .shortcut {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 26px;
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: var(--surface-soft);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.83rem;
+      font-weight: 900;
+    }
+
+    .verdict-button .verdict-copy {
+      display: grid;
+      gap: 2px;
+    }
+
+    .verdict-button .verdict-title {
+      font-size: 0.92rem;
+    }
+
+    .verdict-button .verdict-subtitle {
+      color: var(--subtle);
+      font-size: 0.73rem;
+      font-weight: 700;
+    }
+
+    .verdict-button[data-verdict="exact_correct"].active,
+    .verdict-button[data-verdict="exact_correct"]:hover {
+      border-color: #22c55e;
+      background: var(--green-soft);
+    }
+
+    .verdict-button[data-verdict="minor_boundary_issue"].active,
+    .verdict-button[data-verdict="minor_boundary_issue"]:hover {
+      border-color: #f59e0b;
+      background: var(--amber-soft);
+    }
+
+    .verdict-button[data-verdict="curation_error"].active,
+    .verdict-button[data-verdict="curation_error"]:hover {
+      border-color: #ef4444;
+      background: var(--red-soft);
+    }
+
+    .verdict-button[data-verdict="source_ambiguous"].active,
+    .verdict-button[data-verdict="source_ambiguous"]:hover {
+      border-color: #8b5cf6;
+      background: var(--violet-soft);
+    }
+
+    .keyboard-hints {
+      margin: 12px 0 0;
+      color: var(--subtle);
+      font-size: 0.8rem;
+    }
+
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      min-height: 22px;
+      padding: 1px 6px;
+      border: 1px solid var(--line);
+      border-bottom-width: 2px;
+      border-radius: 6px;
+      background: #ffffff;
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.75rem;
+      font-weight: 900;
+    }
+
+    .stats-panel[hidden] {
+      display: none;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .stat-tile {
+      min-width: 0;
+      padding: 12px;
+      border: 1px solid var(--line-soft);
+      border-radius: 12px;
+      background: var(--surface-soft);
+    }
+
+    .stat-label {
+      margin-bottom: 5px;
+      color: var(--subtle);
+      font-size: 0.7rem;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .stat-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.9rem;
+      font-weight: 850;
+      overflow-wrap: anywhere;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line-soft);
+      border-radius: 12px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+    }
+
+    th,
+    td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--line-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface-soft);
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-weight: 900;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .empty-state {
+      padding: 30px;
+      color: var(--subtle);
+      text-align: center;
+    }
+
+    .loading-shell {
+      display: grid;
+      min-height: 100vh;
+      place-items: center;
+      color: var(--muted);
+    }
+
+    @media (max-width: 1120px) {
+      .topbar,
+      .layout,
+      .comparison-grid,
+      .verdict-layout {
+        grid-template-columns: 1fr;
+      }
+
+      .sidebar {
+        position: static;
+        max-height: 420px;
+      }
+
+      .item-list {
+        max-height: 300px;
+      }
+
+      .stats-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 680px) {
+      .app-shell {
+        padding: 12px;
+      }
+
+      .topbar {
+        padding: 18px;
+      }
+
+      .reviewer-row,
+      .metadata-grid,
+      .verdict-buttons,
+      .stats-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
 </head>
 <body>
-  <main id="app"><h1>MedData Blind QC Workbench (Loading...)</h1></main>
+  <div class="app-shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">ACC-05 / D011 local loopback workbench</div>
+        <h1>Human Blind QC Workbench</h1>
+        <div class="study-line">
+          <span>Study</span>
+          <span id="study-id" class="study-id-value">Loading…</span>
+          <span id="mode-badge" class="badge single">Single-Rater (human_vs_system)</span>
+        </div>
+      </div>
+      <div class="header-controls">
+        <div class="reviewer-row">
+          <label class="field-label" for="reviewer-name">
+            Reviewer Name
+            <input id="reviewer-name" type="text" value="Owner" autocomplete="off" />
+          </label>
+          <div class="progress-block" aria-label="Blind QC progress">
+            <div class="progress-meta">
+              <span>Signed progress</span>
+              <span id="progress-text">0 / 80</span>
+            </div>
+            <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+          </div>
+        </div>
+        <div class="filter-toggle" role="group" aria-label="Item filter">
+          <button type="button" class="active" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-filter="unreviewed" aria-pressed="false">Unreviewed</button>
+          <button type="button" data-filter="errors" aria-pressed="false">Errors</button>
+        </div>
+      </div>
+    </header>
+
+    <section class="dual-mode-toolbar" aria-label="Dual-Mode Toolbar D011">
+      <span class="toolbar-title">Dual-Mode Toolbar (D011)</span>
+      <button id="export-rater2-btn" class="button" type="button">Export Rater-2 Blind Pack (Answers Stripped)</button>
+      <button id="import-rater2-btn" class="button" type="button">Import Rater-2 Completed JSON</button>
+      <input id="import-rater2-input" type="file" accept="application/json,.json" hidden />
+      <button id="finalize-btn" class="button primary not-ready" type="button" aria-disabled="true">Finalize Blind QC Report</button>
+      <span id="finalize-hint" class="toolbar-status">Waiting for state…</span>
+    </section>
+
+    <div class="layout">
+      <aside class="sidebar" aria-label="QC item sidebar">
+        <div class="sidebar-head">
+          <h2>QC Items</h2>
+          <span id="item-count" class="sidebar-count">0 shown</span>
+        </div>
+        <div id="stratum-summary" class="stratum-summary"></div>
+        <nav id="item-list" class="item-list" aria-label="Blind QC sample list"></nav>
+      </aside>
+
+      <main class="workspace">
+        <div id="notice" class="notice" role="status" aria-live="polite">Loading blind QC state from the local loopback API…</div>
+
+        <section class="comparison-grid" aria-label="Side-by-side verification workspace">
+          <article class="card record-card">
+            <div class="card-header">
+              <h2>Structured Curated Record</h2>
+              <span id="current-sample-id" class="study-id-value">—</span>
+            </div>
+            <dl id="record-fields" class="metadata-grid"></dl>
+            <h3>Claim Summary</h3>
+            <p id="claim-summary" class="claim-box">No item selected.</p>
+          </article>
+
+          <article class="card span-card">
+            <div class="card-header">
+              <h2>Original Exact Span Verification Box</h2>
+              <span id="source-file" class="study-id-value">source_file: —</span>
+            </div>
+            <div class="span-scroll"><mark id="exact-span" class="exact-span-mark">No exact span loaded.</mark></div>
+            <p class="verification-hint">Verify the structured extraction against the verbatim source span. A curation error verdict tombstones the record in errata review.</p>
+          </article>
+        </section>
+
+        <section class="card verdict-card" aria-label="Verdict entry">
+          <div class="card-header">
+            <h2>Blind Verdict</h2>
+            <span id="verdict-status" class="sidebar-count">No verdict for current item</span>
+          </div>
+          <div class="verdict-layout">
+            <div>
+              <div class="verdict-buttons" role="group" aria-label="Verdict choices">
+                <button type="button" class="verdict-button" data-verdict="exact_correct">
+                  <span class="shortcut">1</span>
+                  <span class="verdict-copy"><span class="verdict-title">exact_correct</span><span class="verdict-subtitle">Extraction exactly matches the source</span></span>
+                </button>
+                <button type="button" class="verdict-button" data-verdict="minor_boundary_issue">
+                  <span class="shortcut">2</span>
+                  <span class="verdict-copy"><span class="verdict-title">minor_boundary_issue</span><span class="verdict-subtitle">Correct claim, imperfect span boundary</span></span>
+                </button>
+                <button type="button" class="verdict-button" data-verdict="curation_error">
+                  <span class="shortcut">3</span>
+                  <span class="verdict-copy"><span class="verdict-title">curation_error</span><span class="verdict-subtitle">Tombstone: hallucination or material error</span></span>
+                </button>
+                <button type="button" class="verdict-button" data-verdict="source_ambiguous">
+                  <span class="shortcut">4</span>
+                  <span class="verdict-copy"><span class="verdict-title">source_ambiguous</span><span class="verdict-subtitle">Source evidence is genuinely ambiguous</span></span>
+                </button>
+              </div>
+              <p class="keyboard-hints">
+                Shortcuts: <span class="kbd">1</span> exact_correct, <span class="kbd">2</span> minor_boundary_issue,
+                <span class="kbd">3</span> curation_error (Tombstone), <span class="kbd">4</span> source_ambiguous.
+                Navigate with <span class="kbd">ArrowLeft</span>/<span class="kbd">ArrowRight</span> or
+                <span class="kbd">k</span>/<span class="kbd">j</span>. Shortcuts are disabled while typing in inputs or notes.
+              </p>
+            </div>
+            <label class="field-label" for="verdict-note">
+              Optional note
+              <textarea id="verdict-note" placeholder="Optional reviewer note for this sample"></textarea>
+            </label>
+          </div>
+        </section>
+
+        <section id="stats-panel" class="card stats-panel" aria-label="Live Statistical Summary Panel" hidden>
+          <div class="card-header">
+            <h2>Live Statistical Summary Panel</h2>
+            <span id="report-path" class="sidebar-count"></span>
+          </div>
+          <div id="stats-grid" class="stats-grid"></div>
+          <h3>Adjudication Queue</h3>
+          <div id="adjudication-container"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
   <script>
-    // Placeholder minimal stub before L3 Devin UI implementation.
-    window.WORKBENCH_API = {
-      state: '/api/state',
-      verdict: '/api/verdict',
-      exportRater2: '/api/export-rater2',
-      importRater2: '/api/import-rater2',
-      finalize: '/api/finalize'
-    };
+    (() => {
+      'use strict';
+
+      const API = Object.freeze({
+        state: '/api/state',
+        verdict: '/api/verdict',
+        exportRater2: '/api/export-rater2',
+        importRater2: '/api/import-rater2',
+        finalize: '/api/finalize'
+      });
+      window.WORKBENCH_API = API;
+
+      const VERDICT_KEYS = Object.freeze({
+        '1': 'exact_correct',
+        '2': 'minor_boundary_issue',
+        '3': 'curation_error',
+        '4': 'source_ambiguous'
+      });
+      const ERROR_VERDICTS = new Set(['minor_boundary_issue', 'curation_error', 'source_ambiguous']);
+
+      const app = {
+        data: null,
+        selectedIndex: 0,
+        filter: 'all',
+        busy: false
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) {
+          node.className = className;
+        }
+        if (text !== undefined && text !== null) {
+          node.textContent = String(text);
+        }
+        return node;
+      }
+
+      function clear(node) {
+        node.replaceChildren();
+      }
+
+      function textOrDash(value) {
+        if (value === undefined || value === null || value === '') {
+          return '—';
+        }
+        return String(value);
+      }
+
+      function formatNumber(value, digits = 4) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          return 'N/A';
+        }
+        return value.toFixed(digits).replace(/0+$/, '').replace(/\.$/, '');
+      }
+
+      function formatPercent(value) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          return 'N/A';
+        }
+        return `${(value * 100).toFixed(2)}%`;
+      }
+
+      function formatCi(value) {
+        if (!Array.isArray(value) || value.length < 2) {
+          return 'N/A';
+        }
+        return `[${formatNumber(value[0], 4)}, ${formatNumber(value[1], 4)}]`;
+      }
+
+      async function fetchJson(url, options = {}) {
+        const response = await fetch(url, Object.assign({ cache: 'no-store' }, options));
+        let payload = null;
+        try {
+          payload = await response.json();
+        } catch (error) {
+          payload = null;
+        }
+        if (!response.ok) {
+          const message = payload && payload.error ? payload.error : `HTTP ${response.status}`;
+          const err = new Error(message);
+          err.status = response.status;
+          err.payload = payload;
+          throw err;
+        }
+        return payload;
+      }
+
+      function showNotice(message, kind = '') {
+        const notice = $('notice');
+        notice.className = `notice${kind ? ` ${kind}` : ''}`;
+        notice.textContent = message;
+      }
+
+      function setBusy(isBusy) {
+        app.busy = isBusy;
+        $('export-rater2-btn').disabled = isBusy;
+        $('import-rater2-btn').disabled = isBusy;
+        $('finalize-btn').disabled = isBusy || !app.data;
+        document.querySelectorAll('.verdict-button').forEach((button) => {
+          button.disabled = isBusy || !currentItem();
+        });
+      }
+
+      function items() {
+        return app.data && Array.isArray(app.data.items) ? app.data.items : [];
+      }
+
+      function verdicts() {
+        return app.data && app.data.verdicts ? app.data.verdicts : {};
+      }
+
+      function currentItem() {
+        const list = items();
+        if (!list.length) {
+          return null;
+        }
+        if (app.selectedIndex < 0 || app.selectedIndex >= list.length) {
+          app.selectedIndex = 0;
+        }
+        return list[app.selectedIndex];
+      }
+
+      function verdictFor(item) {
+        if (!item) {
+          return null;
+        }
+        return verdicts()[item.sample_id] || null;
+      }
+
+      function allowedVerdicts() {
+        if (app.data && Array.isArray(app.data.verdict_choices) && app.data.verdict_choices.length) {
+          return app.data.verdict_choices.map((choice) => String(choice));
+        }
+        return Object.values(VERDICT_KEYS);
+      }
+
+      function visibleEntries() {
+        const vmap = verdicts();
+        return items().map((item, index) => ({ item, index, verdict: vmap[item.sample_id] })).filter(({ verdict }) => {
+          if (app.filter === 'unreviewed') {
+            return !verdict;
+          }
+          if (app.filter === 'errors') {
+            return Boolean(verdict && ERROR_VERDICTS.has(verdict.verdict));
+          }
+          return true;
+        });
+      }
+
+      async function refreshState(renderAfter = true) {
+        const payload = await fetchJson(API.state);
+        app.data = payload;
+        const list = items();
+        if (app.selectedIndex >= list.length) {
+          app.selectedIndex = Math.max(0, list.length - 1);
+        }
+        if (renderAfter) {
+          render();
+        }
+        return payload;
+      }
+
+      function render() {
+        if (!app.data) {
+          return;
+        }
+        renderHeader();
+        renderToolbarState();
+        renderSidebar();
+        renderWorkspace();
+        renderStats();
+        setBusy(false);
+      }
+
+      function renderHeader() {
+        const data = app.data;
+        $('study-id').textContent = textOrDash(data.study_id);
+        const modeBadge = $('mode-badge');
+        if (data.mode === 'dual_human') {
+          modeBadge.textContent = 'Dual-Human (human_vs_human)';
+          modeBadge.className = 'badge dual';
+        } else {
+          modeBadge.textContent = 'Single-Rater (human_vs_system)';
+          modeBadge.className = 'badge single';
+        }
+        const signed = Number(data.signed_count || 0);
+        const minimum = Number(data.min_samples_required || 0);
+        const target = Number(data.target_n || items().length || 0);
+        $('progress-text').textContent = `${signed} / ${minimum} required (${target} target)`;
+        const pct = minimum > 0 ? Math.min(100, (signed / minimum) * 100) : 0;
+        $('progress-fill').style.width = `${pct}%`;
+      }
+
+      function renderToolbarState() {
+        const signed = Number(app.data.signed_count || 0);
+        const minimum = Number(app.data.min_samples_required || 0);
+        const rater2Count = Number(app.data.rater2_signed_count || 0);
+        const finalizeBtn = $('finalize-btn');
+        const ready = signed >= minimum;
+        finalizeBtn.classList.toggle('not-ready', !ready);
+        finalizeBtn.setAttribute('aria-disabled', ready ? 'false' : 'true');
+        const base = ready
+          ? `Ready to finalize: ${signed}/${minimum} signed verdicts.`
+          : `Not ready: ${signed}/${minimum} signed verdicts; clicking now surfaces the server gate.`;
+        $('finalize-hint').textContent = `${base} Rater-2 signed: ${rater2Count}.`;
+      }
+
+      function renderSidebar() {
+        const list = $('item-list');
+        clear(list);
+        const entries = visibleEntries();
+        $('item-count').textContent = `${entries.length} shown / ${items().length} total`;
+
+        const summary = $('stratum-summary');
+        clear(summary);
+        const counts = app.data.sample_strata_counts || {};
+        Object.keys(counts).sort().forEach((stratum) => {
+          summary.appendChild(el('span', 'stratum-pill', `${stratum}: ${counts[stratum]}`));
+        });
+
+        if (!entries.length) {
+          list.appendChild(el('div', 'empty-state', 'No items match the current filter.'));
+          return;
+        }
+
+        entries.forEach(({ item, index, verdict }) => {
+          const row = el('button', 'item-row');
+          row.type = 'button';
+          row.dataset.index = String(index);
+          if (index === app.selectedIndex) {
+            row.classList.add('selected');
+          }
+          row.appendChild(el('span', 'item-id', item.sample_id));
+          row.appendChild(el('span', 'item-stratum', item.stratum));
+          const chip = el('span', 'status-chip');
+          const dot = el('span', `status-dot${verdict ? ` ${verdict.verdict}` : ''}`);
+          chip.appendChild(dot);
+          chip.appendChild(document.createTextNode(verdict ? verdict.verdict : 'unreviewed'));
+          row.appendChild(chip);
+          row.addEventListener('click', () => selectItem(index));
+          list.appendChild(row);
+        });
+      }
+
+      function renderWorkspace() {
+        const item = currentItem();
+        const fields = $('record-fields');
+        clear(fields);
+        if (!item) {
+          $('current-sample-id').textContent = '—';
+          $('claim-summary').textContent = 'No item selected.';
+          $('source-file').textContent = 'source_file: —';
+          $('exact-span').textContent = 'No exact span loaded.';
+          $('verdict-note').value = '';
+          $('verdict-status').textContent = 'No verdict for current item';
+          updateVerdictButtons(null);
+          return;
+        }
+
+        $('current-sample-id').textContent = item.sample_id;
+        const fieldDefs = [
+          ['curated_record_id', item.curated_record_id],
+          ['evidence_entry_id', item.evidence_entry_id],
+          ['canonical_entity_id', item.canonical_entity_id],
+          ['registry_id', item.registry_id],
+          ['source_dataset', item.source_dataset],
+          ['stratum', item.stratum]
+        ];
+        fieldDefs.forEach(([label, value]) => {
+          const wrapper = el('div', 'metadata-field');
+          wrapper.appendChild(el('dt', '', label));
+          wrapper.appendChild(el('dd', '', textOrDash(value)));
+          fields.appendChild(wrapper);
+        });
+        $('claim-summary').textContent = textOrDash(item.claim_summary);
+        $('source-file').textContent = `source_file: ${textOrDash(item.source_file)}`;
+        $('exact-span').textContent = textOrDash(item.exact_span);
+
+        const verdict = verdictFor(item);
+        $('verdict-note').value = verdict && verdict.note ? verdict.note : '';
+        $('verdict-status').textContent = verdict
+          ? `Current verdict: ${verdict.verdict} by ${verdict.reviewer || 'Owner'}`
+          : 'No verdict for current item';
+        updateVerdictButtons(verdict ? verdict.verdict : null);
+      }
+
+      function updateVerdictButtons(activeVerdict) {
+        document.querySelectorAll('.verdict-button').forEach((button) => {
+          const active = button.dataset.verdict === activeVerdict;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
+
+      function addStat(label, value) {
+        const tile = el('div', 'stat-tile');
+        tile.appendChild(el('div', 'stat-label', label));
+        tile.appendChild(el('div', 'stat-value', value));
+        $('stats-grid').appendChild(tile);
+      }
+
+      function renderStats() {
+        const report = app.data.report;
+        const panel = $('stats-panel');
+        if (!report) {
+          panel.hidden = true;
+          return;
+        }
+        panel.hidden = false;
+        $('report-path').textContent = app.data.report.report_digest ? `digest ${String(app.data.report.report_digest).slice(0, 16)}…` : '';
+        const grid = $('stats-grid');
+        clear(grid);
+
+        const dual = report.dual_rater || {};
+        const humanVsSystem = report.human_vs_system || {};
+        const bootstrap = report.stratified_bootstrap_95_ci || {};
+        const agreementLabel = report.agreement_kind === 'human_vs_human'
+          ? 'human_vs_human (independent human raters)'
+          : 'human_vs_system (human blind review vs system initial verdict)';
+        const kappaLabel = dual.cohens_kappa === null || dual.cohens_kappa === undefined
+          ? 'N/A (single-rater mode; never fabricated)'
+          : formatNumber(dual.cohens_kappa, 4);
+
+        addStat('mode', textOrDash(report.mode));
+        addStat('agreement_kind', agreementLabel);
+        addStat('stratified_weighted_accuracy', formatPercent(report.stratified_weighted_accuracy));
+        addStat('wilson_95_ci', formatCi(report.wilson_95_ci));
+        addStat('stratified_bootstrap_95_ci.ci', `${formatCi(bootstrap.ci)} (${Number(bootstrap.iterations || 0)} iterations)`);
+        addStat('jeffreys_beta_95_cri', formatCi(report.jeffreys_beta_95_cri));
+        addStat('human_vs_system.raw_agreement', formatPercent(humanVsSystem.raw_agreement));
+        addStat('dual_rater.cohens_kappa', kappaLabel);
+        addStat('curation_errors_tombstoned', textOrDash(report.curation_errors_tombstoned));
+        addStat('signed_count', `${textOrDash(report.signed_count)} / ${textOrDash(report.target_sample_n)}`);
+        addStat('dual_rater.raw_agreement', dual.raw_agreement === null || dual.raw_agreement === undefined ? 'N/A' : formatPercent(dual.raw_agreement));
+        addStat('verdict_counts', Object.entries(report.verdict_counts || {}).map(([key, value]) => `${key}: ${value}`).join(' · '));
+
+        renderAdjudicationQueue(report);
+      }
+
+      function renderAdjudicationQueue(report) {
+        const container = $('adjudication-container');
+        clear(container);
+        const dual = report.dual_rater || {};
+        const queue = Array.isArray(dual.adjudication_queue) ? dual.adjudication_queue : [];
+        if (report.mode !== 'dual_human') {
+          container.appendChild(el('div', 'empty-state', 'N/A (single-rater mode; never fabricated). Import Rater-2 verdicts to enable human_vs_human adjudication.'));
+          return;
+        }
+        const wrap = el('div', 'table-wrap');
+        const table = el('table');
+        const thead = el('thead');
+        const headRow = el('tr');
+        ['sample_id', 'curated_record_id', 'stratum', 'rater1_verdict', 'rater2_verdict', 'adjudication_status'].forEach((heading) => {
+          headRow.appendChild(el('th', '', heading));
+        });
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+        const tbody = el('tbody');
+        if (!queue.length) {
+          const tr = el('tr');
+          const td = el('td', '', 'No adjudications pending: Rater-1 and Rater-2 agree on all paired items.');
+          td.colSpan = 6;
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+        }
+        queue.forEach((row) => {
+          const tr = el('tr');
+          [row.sample_id, row.curated_record_id, row.stratum, row.rater1_verdict, row.rater2_verdict, row.adjudication_status].forEach((value) => {
+            tr.appendChild(el('td', '', textOrDash(value)));
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+      }
+
+      function selectItem(index) {
+        app.selectedIndex = index;
+        renderSidebar();
+        renderWorkspace();
+      }
+
+      function navigate(delta) {
+        const list = items();
+        if (!list.length) {
+          return;
+        }
+        const entries = visibleEntries();
+        if (!entries.length) {
+          return;
+        }
+        const visibleIndexes = entries.map((entry) => entry.index);
+        const currentPos = visibleIndexes.indexOf(app.selectedIndex);
+        const nextPos = currentPos === -1
+          ? 0
+          : (currentPos + delta + visibleIndexes.length) % visibleIndexes.length;
+        selectItem(visibleIndexes[nextPos]);
+      }
+
+      function nextUnreviewedIndex(fromIndex) {
+        const list = items();
+        const vmap = verdicts();
+        if (!list.length) {
+          return null;
+        }
+        for (let step = 1; step <= list.length; step += 1) {
+          const idx = (fromIndex + step) % list.length;
+          if (!vmap[list[idx].sample_id]) {
+            return idx;
+          }
+        }
+        return null;
+      }
+
+      async function submitVerdict(verdict) {
+        const item = currentItem();
+        if (!item || app.busy) {
+          return;
+        }
+        if (!allowedVerdicts().includes(verdict)) {
+          showNotice(`Verdict ${verdict} is not in the server-provided verdict_choices list.`, 'error');
+          return;
+        }
+        setBusy(true);
+        const reviewer = $('reviewer-name').value.trim() || 'Owner';
+        const note = $('verdict-note').value;
+        try {
+          const response = await fetchJson(API.verdict, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sample_id: item.sample_id,
+              verdict,
+              reviewer,
+              note
+            })
+          });
+          await refreshState(false);
+          const next = nextUnreviewedIndex(app.selectedIndex);
+          if (next !== null) {
+            app.selectedIndex = next;
+          }
+          render();
+          showNotice(`Verdict recorded for ${item.sample_id}: ${verdict}. Signed ${response.signed_count}/${response.target_n}.`, 'ok');
+        } catch (error) {
+          setBusy(false);
+          showNotice(`Verdict submission failed: ${error.message}`, 'error');
+        }
+      }
+
+      function downloadJson(payload, filename) {
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      async function exportRater2() {
+        if (app.busy) {
+          return;
+        }
+        setBusy(true);
+        try {
+          const pack = await fetchJson(API.exportRater2);
+          downloadJson(pack, 'rater2_blind_pack.json');
+          const strippedLabel = pack.rater1_answers_stripped === true ? 'rater1_answers_stripped: true' : 'rater1_answers_stripped: false';
+          showNotice(`Exported Rater-2 blind pack with ${pack.target_n || 0} items; ${strippedLabel}.`, 'ok');
+        } catch (error) {
+          showNotice(`Rater-2 export failed: ${error.message}`, 'error');
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      function readFileAsText(file) {
+        if (typeof file.text === 'function') {
+          return file.text();
+        }
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(reader.error || new Error('Unable to read selected file'));
+          reader.readAsText(file);
+        });
+      }
+
+      async function importRater2File(file) {
+        if (!file || app.busy) {
+          return;
+        }
+        setBusy(true);
+        try {
+          const text = await readFileAsText(file);
+          const parsed = JSON.parse(text);
+          const response = await fetchJson(API.importRater2, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(parsed)
+          });
+          await refreshState(false);
+          render();
+          showNotice(`Imported Rater-2 pack: ${response.rater2_signed_count} signed verdicts; mode_ready=${response.mode_ready}.`, 'ok');
+        } catch (error) {
+          setBusy(false);
+          showNotice(`Rater-2 import failed: ${error.message}`, 'error');
+        }
+      }
+
+      async function finalizeReport() {
+        if (!app.data || app.busy) {
+          return;
+        }
+        const signed = Number(app.data.signed_count || 0);
+        const minimum = Number(app.data.min_samples_required || 0);
+        setBusy(true);
+        if (signed < minimum) {
+          showNotice(`Finalize requested early at ${signed}/${minimum}; the server gate response will be shown if it rejects the request.`, 'warn');
+        }
+        try {
+          const response = await fetchJson(API.finalize, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ bootstrap_iters: 10000, allow_partial: false })
+          });
+          await refreshState(false);
+          if (response.report) {
+            app.data.report = response.report;
+          }
+          render();
+          showNotice(`Blind QC report finalized: ${response.report_path || 'report path returned by server'}.`, 'ok');
+        } catch (error) {
+          setBusy(false);
+          showNotice(`Finalize blocked: ${error.message}`, 'error');
+        }
+      }
+
+      function bindEvents() {
+        document.querySelectorAll('.filter-toggle button').forEach((button) => {
+          button.addEventListener('click', () => {
+            app.filter = button.dataset.filter || 'all';
+            document.querySelectorAll('.filter-toggle button').forEach((other) => {
+              const active = other === button;
+              other.classList.toggle('active', active);
+              other.setAttribute('aria-pressed', active ? 'true' : 'false');
+            });
+            const entries = visibleEntries();
+            if (entries.length && !entries.some((entry) => entry.index === app.selectedIndex)) {
+              app.selectedIndex = entries[0].index;
+            }
+            renderSidebar();
+            renderWorkspace();
+          });
+        });
+
+        document.querySelectorAll('.verdict-button').forEach((button) => {
+          button.addEventListener('click', () => submitVerdict(button.dataset.verdict));
+        });
+
+        $('export-rater2-btn').addEventListener('click', exportRater2);
+        $('import-rater2-btn').addEventListener('click', () => $('import-rater2-input').click());
+        $('import-rater2-input').addEventListener('change', (event) => {
+          const file = event.target.files && event.target.files[0];
+          importRater2File(file);
+          event.target.value = '';
+        });
+        $('finalize-btn').addEventListener('click', finalizeReport);
+
+        document.addEventListener('keydown', (event) => {
+          const target = event.target;
+          if (target && target.closest && target.closest('input, textarea, select, [contenteditable="true"]')) {
+            return;
+          }
+          if (event.ctrlKey || event.metaKey || event.altKey) {
+            return;
+          }
+          if (Object.prototype.hasOwnProperty.call(VERDICT_KEYS, event.key)) {
+            event.preventDefault();
+            submitVerdict(VERDICT_KEYS[event.key]);
+            return;
+          }
+          if (event.key === 'ArrowRight' || event.key === 'j') {
+            event.preventDefault();
+            navigate(1);
+          } else if (event.key === 'ArrowLeft' || event.key === 'k') {
+            event.preventDefault();
+            navigate(-1);
+          }
+        });
+      }
+
+      async function init() {
+        bindEvents();
+        try {
+          await refreshState(false);
+          const firstUnreviewed = items().findIndex((item) => !verdicts()[item.sample_id]);
+          app.selectedIndex = firstUnreviewed === -1 ? 0 : firstUnreviewed;
+          render();
+          showNotice('Blind QC state loaded. Verify each curated record against its exact source span.', 'ok');
+        } catch (error) {
+          showNotice(`Unable to load blind QC state: ${error.message}`, 'error');
+          setBusy(false);
+        }
+      }
+
+      init();
+    })();
   </script>
 </body>
 </html>

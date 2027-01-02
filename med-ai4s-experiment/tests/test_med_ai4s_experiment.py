@@ -551,3 +551,42 @@ def test_install_py_registers_med_ai4s_experiment_in_sandbox(tmp_path: Path):
     assert r2.returncode == 0, r2.stdout + r2.stderr
     assert (target / "med-ai4s-experiment" / "SKILL.md").is_file()
     assert not (target / "med-ai4s-experiment" / "tests").exists()
+
+
+def test_ui_assets_offline_xss_safe_and_contract_complete():
+    import re
+    assets = SKILL_ROOT / "assets"
+    bqc_html = (assets / "blind_qc_ui.html").read_text(encoding="utf-8")
+    portal_html = (assets / "portal_template.html").read_text(encoding="utf-8")
+
+    for name, html in (("blind_qc_ui.html", bqc_html), ("portal_template.html", portal_html)):
+        raw = (assets / name).read_bytes()
+        assert b"\r\n" not in raw, f"{name} must use LF line endings"
+        ext_urls = re.findall(r"https?://[^\s\"'<>]+", html)
+        assert not ext_urls, f"{name} must be 100% offline with zero external CDN URLs: {ext_urls}"
+        assert "innerHTML" not in html, f"{name} must use XSS-safe DOM APIs, not innerHTML"
+
+    for token in (
+        "/api/state",
+        "/api/verdict",
+        "/api/export-rater2",
+        "/api/import-rater2",
+        "/api/finalize",
+        "human_vs_system",
+        "human_vs_human",
+        "exact_correct",
+        "minor_boundary_issue",
+        "curation_error",
+        "source_ambiguous",
+    ):
+        assert token in bqc_html, f"blind_qc_ui.html missing contract token: {token}"
+
+    for token in (
+        "__STUDY_TITLE__",
+        "__STUDY_ID__",
+        "portal_data.json",
+        "portal_manifest.json",
+        "canonical_rows_sha256",
+        "row_count",
+    ):
+        assert token in portal_html, f"portal_template.html missing contract token: {token}"
