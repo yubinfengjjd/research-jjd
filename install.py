@@ -2,7 +2,7 @@
 """Install the medfig-* figure skills, scipilot-medimg-figure-skill and the medical writing suite (stdlib only).
 
 Copies ONLY the directories listed in SKILLS: medfig-suite, medfig-plan, medfig-render, medfig-orchestrate,
-medfig-outline, medfig-schematic, medfig-illustrator, scipilot-medimg-figure-skill (medfig-render calls its
+medfig-outline, medfig-schematic, medfig-illustrator, medfig-medai4s, scipilot-medimg-figure-skill (medfig-render calls its
 scripts/), medical-sci-methods, medical-sci-legends, medical-sci-results, medical-sci-introduction,
 medical-sci-discussion, medical-sci-abstract, medical-sci-finalize, medical-sci-references, medical-sci-submission, medpaper-pipeline,
 medical-research-plan, medimg-experiment, med-ai4s-experiment, socratic-project-manager, anti-defensive-writing and sci-figure-replica.
@@ -28,7 +28,7 @@ from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parent
 SKILLS = ("medfig-suite", "medfig-plan", "medfig-render", "medfig-orchestrate", "medfig-outline", "medfig-schematic",
-          "medfig-illustrator", "scipilot-medimg-figure-skill",
+          "medfig-illustrator", "medfig-medai4s", "scipilot-medimg-figure-skill",
           "medical-sci-methods", "medical-sci-legends", "medical-sci-results", "medical-sci-introduction",
           "medical-sci-discussion", "medical-sci-abstract", "medical-sci-finalize", "medical-sci-references", "medical-sci-submission",
           "medpaper-pipeline", "medical-research-plan", "medimg-experiment", "med-ai4s-experiment",
