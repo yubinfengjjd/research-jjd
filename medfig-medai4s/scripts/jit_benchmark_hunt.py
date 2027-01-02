@@ -164,6 +164,8 @@ def _compact_license(license_text: str, license_href: str, fallback: str = "") -
         return "CC BY-SA 4.0"
     if "creativecommons.org/licenses/by-nc/4.0" in combined or "cc by-nc 4.0" in combined:
         return "CC BY-NC 4.0"
+    if "creativecommons.org/licenses/by-nc-nd/4.0" in combined or "cc by-nc-nd 4.0" in combined:
+        return "CC BY-NC-ND 4.0"
     if "creativecommons.org/licenses/by-nc-sa/4.0" in combined or "cc by-nc-sa 4.0" in combined:
         return "CC BY-NC-SA 4.0"
     if "creativecommons.org/publicdomain/zero" in combined or "cc0" in combined:

@@ -315,13 +315,13 @@ def plot_coaxial_bar_beeswarm_window(
         y_hi_bound = float(np.nanmax(idf[inflection_hi_col] if inflection_hi_col in idf.columns else iy))
         y_lo_bound = float(np.nanmin(idf[inflection_lo_col] if inflection_lo_col in idf.columns else iy))
         y_rng = max(y_hi_bound - y_lo_bound, 1e-6)
-        ax_right.set_ylim(y_lo_bound - 0.10 * y_rng, y_hi_bound + 0.18 * y_rng)
+        ax_right.set_ylim(y_lo_bound - 0.10 * y_rng, y_hi_bound + 0.25 * y_rng)
 
         if threshold_window is not None and threshold_label:
             w_mid = 0.5 * (threshold_window[0] + threshold_window[1])
             ax_right.text(
                 w_mid,
-                y_hi_bound + 0.08 * y_rng,
+                y_hi_bound + 0.13 * y_rng,
                 threshold_label,
                 ha="center",
                 va="center",
@@ -468,12 +468,33 @@ def plot_calib_mirror_dca(
     ax_mir.bar(bx, pos_h, width=bw, color=sem["highlight"], edgecolor="#FFFFFF", linewidth=0.25, alpha=0.88, zorder=3)
     ax_mir.bar(bx, -neg_h, width=bw, color=sem["baseline"], edgecolor="#FFFFFF", linewidth=0.25, alpha=0.72, zorder=3)
     ax_mir.axhline(0.0, color=sem["ink"], linewidth=float(st["axis_line_pt"]), zorder=4)
-    ax_mir.set_ylim(-max_h * 1.18, max_h * 1.18)
+    ax_mir.set_ylim(-max_h * 1.24, max_h * 1.24)
     ax_mir.set_yticks([])
     ax_mir.set_xlabel("Predicted probability")
     ax_mir.set_ylabel("Density", labelpad=6)
-    ax_mir.text(0.98, max_h * 0.62, "Event (+)", ha="right", va="center", fontsize=float(ty["cell_label_pt"]) * sc, color=sem["highlight"], fontweight="bold")
-    ax_mir.text(0.98, -max_h * 0.62, f"Non-event ({format_minus('-')})", ha="right", va="center", fontsize=float(ty["cell_label_pt"]) * sc, color=sem["muted_ink"])
+    # Place Event (+) and Non-event (-) labels dynamically on whichever margin has lower density
+    k_edge = max(1, len(pos_h) // 4)
+    pos_left = float(np.nanmean(pos_h[:k_edge])) <= float(np.nanmean(pos_h[-k_edge:]))
+    neg_left = float(np.nanmean(neg_h[:k_edge])) <= float(np.nanmean(neg_h[-k_edge:]))
+    ax_mir.text(
+        0.025 if pos_left else 0.975,
+        max_h * 0.72,
+        "Event (+)",
+        ha="left" if pos_left else "right",
+        va="center",
+        fontsize=float(ty["cell_label_pt"]) * sc,
+        color=sem["highlight"],
+        fontweight="bold",
+    )
+    ax_mir.text(
+        0.025 if neg_left else 0.975,
+        -max_h * 0.72,
+        f"Non-event ({format_minus('-')})",
+        ha="left" if neg_left else "right",
+        va="center",
+        fontsize=float(ty["cell_label_pt"]) * sc,
+        color=sem["muted_ink"],
+    )
     style_axes_clean(ax_mir, pal, grid="x")
 
     axes_out: dict[str, plt.Axes] = {"calibration": ax_cal, "mirror_dist": ax_mir}

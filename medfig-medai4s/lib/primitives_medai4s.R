@@ -1052,7 +1052,7 @@ plot_dual_alluvial <- function(
   fill_map <- setNames(rep_len(c(pal$discrete, pal$pastel), length(fill_lvls)), fill_lvls)
 
   # Precompute exact stratum centroids matching ggplot2/ggalluvial bottom-to-top factor stack
-  wrap_strat <- function(s) paste(strwrap(as.character(s), width = 16), collapse = "\n")
+  wrap_strat <- function(s) paste(strwrap(as.character(s), width = 11), collapse = "\n")
   strat_pos <- df %>%
     group_by(.stage, .stratum) %>%
     summarise(
@@ -1069,7 +1069,7 @@ plot_dual_alluvial <- function(
       frac = n_val / total_n,
       hex = unname(fill_map[fill_key]),
       tcol = medai4s_wcag_text(hex, dark_ink = sem$ink),
-      wrapped = ifelse(frac < 0.13, as.character(.stratum), vapply(as.character(.stratum), wrap_strat, character(1))),
+      wrapped = vapply(as.character(.stratum), wrap_strat, character(1)),
       lbl = ifelse(frac >= min_label_frac, paste0(wrapped, "\n", scales::comma(round(n_val))), "")
     ) %>%
     ungroup()
@@ -1079,14 +1079,14 @@ plot_dual_alluvial <- function(
   p <- ggplot(df, aes(x = .stage, stratum = .stratum, alluvium = .alluv, y = .freq)) +
     ggalluvial::geom_alluvium(
       aes(fill = .flow_fill),
-      width = 0.36,
+      width = 0.40,
       alpha = 0.46,
       knot.pos = 0.38,
       color = NA
     ) +
     ggalluvial::geom_stratum(
       aes(fill = .fill_stratum),
-      width = 0.36,
+      width = 0.40,
       color = "#FFFFFF",
       linewidth = medai4s_pt_to_mm(st$tile_border_pt)
     ) +
@@ -1095,9 +1095,9 @@ plot_dual_alluvial <- function(
       aes(x = .stage, y = ymid, label = lbl, color = I(tcol)),
       inherit.aes = FALSE,
       family = base_family,
-      size = (ty$cell_label_pt * sc) / ggplot2::.pt,
+      size = (ty$cell_label_pt * sc * 0.88) / ggplot2::.pt,
       fontface = "bold",
-      lineheight = 0.92
+      lineheight = 0.88
     ) +
     scale_fill_manual(values = fill_map, guide = "none") +
     scale_x_discrete(expand = expansion(add = c(0.28, 0.28))) +
@@ -1255,8 +1255,8 @@ plot_radial_callout_donut <- function(
   left_idx <- which(dat$side < 0)
   # Keep 2-line callouts (category / count (%)) with generous vertical spacing so 6-8 slices never collide
   max_side_n <- max(length(right_idx), length(left_idx), 1L)
-  y_span_lim <- max(1.22, min(1.52, 0.24 * max_side_n + 0.10))
-  min_y_gap <- min(0.36, (2 * y_span_lim) / max(max_side_n + 0.2, 1))
+  y_span_lim <- max(1.36, min(1.62, 0.28 * max_side_n + 0.18))
+  min_y_gap <- min(0.46, (2 * y_span_lim) / max(max_side_n + 0.1, 1))
   if (length(right_idx) > 0L) {
     dat$y_label[right_idx] <- .solve_nonoverlap_y(dat$y_elbow[right_idx], min_gap = min_y_gap, y_lo = -y_span_lim, y_hi = y_span_lim)
   }

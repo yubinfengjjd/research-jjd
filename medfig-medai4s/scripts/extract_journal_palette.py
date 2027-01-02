@@ -273,15 +273,33 @@ def _pick_semantic_hue(colors: list[str], hue_ranges: list[tuple[float, float]],
     return colors[min(fallback_index, len(colors) - 1)]
 
 
+def _ensure_white_contrast(hex_color: str, palettes_lib, min_contrast: float = 2.4) -> str:
+    """Darken an overly pale tint fill gently until readable as foreground ink/curve on white."""
+    cur = hex_color
+    for step in range(1, 14):
+        if palettes_lib.contrast_ratio(cur, "#FFFFFF") >= min_contrast:
+            return cur
+        cur = _darken(hex_color, min(0.55, 0.05 * step))
+    return cur
+
+
 def _synthesize_palette(discrete: list[str], name: str, palettes_lib) -> dict[str, Any]:
-    primary = discrete[0]
-    secondary = discrete[1] if len(discrete) > 1 else discrete[0]
-    alert = _pick_semantic_hue(discrete, [(330.0, 360.0), (0.0, 55.0)], 1)
-    positive = _pick_semantic_hue(discrete, [(85.0, 200.0)], 0)
+    # Choose the strongest foreground-readable hue as primary highlight rather than a pale box fill
+    ranked = sorted(
+        discrete,
+        key=lambda c: palettes_lib.contrast_ratio(c, "#FFFFFF"),
+        reverse=True,
+    )
+    primary = _ensure_white_contrast(ranked[0], palettes_lib, min_contrast=3.0)
+    secondary = _ensure_white_contrast(ranked[1] if len(ranked) > 1 else ranked[0], palettes_lib, min_contrast=2.6)
+    alert_raw = _pick_semantic_hue(discrete, [(330.0, 360.0), (0.0, 55.0)], 1)
+    positive_raw = _pick_semantic_hue(discrete, [(85.0, 200.0)], 0)
+    alert = _ensure_white_contrast(_darken(alert_raw, 0.08), palettes_lib, min_contrast=3.0)
+    positive = _ensure_white_contrast(_darken(positive_raw, 0.04), palettes_lib, min_contrast=2.8)
     semantic = {
         "highlight": primary,
-        "alert": _darken(alert, 0.08),
-        "positive": _darken(positive, 0.04),
+        "alert": alert,
+        "positive": positive,
         "baseline": "#7F8A94",
         "gap_fill": _lighten(primary, 0.82),
         "window_fill": _lighten(primary, 0.88),
@@ -326,8 +344,11 @@ def extract_palette(image_path: Path, out_path: Path, n_colors: int, name: str) 
     n_clusters = min(len(points), max(12, int(n_colors) * 3))
     centers, cluster_weights = _weighted_kmeans(points, weights, n_clusters)
     candidates = _candidate_colors(centers, cluster_weights, palettes_lib)
-    significant_pool = [candidate for candidate in candidates if float(candidate["weight_fraction"]) >= 0.10]
-    dominant_pool = significant_pool if len(significant_pool) >= 3 else candidates[: max(8, int(n_colors) + 2)]
+    # Prefer foreground-legible editorial hues (contrast >= 1.85 against white) over pale schematic box backgrounds
+    legible = [c for c in candidates if palettes_lib.contrast_ratio(c["hex"], "#FFFFFF") >= 1.85]
+    pool_base = legible if len(legible) >= 3 else candidates
+    significant_pool = [candidate for candidate in pool_base if float(candidate["weight_fraction"]) >= 0.08]
+    dominant_pool = significant_pool if len(significant_pool) >= 3 else pool_base[: max(8, int(n_colors) + 2)]
     selected = _greedy_select_colors(dominant_pool, int(n_colors), palettes_lib, tokens)
     if len(selected) < 3:
         raise ValueError(
