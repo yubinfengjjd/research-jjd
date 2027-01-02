@@ -2045,6 +2045,95 @@ def point_to_segment_distance(px, py, x1, y1, x2, y2):
     return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
+ARROW_DIR_COS_MIN = math.cos(math.radians(45.0))
+ARROW_DIR_REVERSED_COS_MAX = -0.5
+
+
+def _dedupe_polygon_points(pts, tol=1e-6):
+    cleaned = []
+    for px, py in pts:
+        if not cleaned or math.hypot(px - cleaned[-1][0], py - cleaned[-1][1]) > tol:
+            cleaned.append((float(px), float(py)))
+    if len(cleaned) >= 2 and math.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= tol:
+        cleaned.pop()
+    return cleaned
+
+
+def _unit_vec(vx, vy):
+    norm = math.hypot(vx, vy)
+    if norm <= 1e-6:
+        return None
+    return (vx / norm, vy / norm)
+
+
+def _arrowhead_directions(pts):
+    """Return intrinsic unit pointing vector(s) (tip away from base) for an SVG arrowhead polygon."""
+    verts = _dedupe_polygon_points(pts)
+    n = len(verts)
+    if n < 3:
+        return []
+
+    if n == 3:
+        diffs = []
+        max_side = 0.0
+        for i in range(3):
+            p = verts[i]
+            q = verts[(i + 1) % 3]
+            r = verts[(i + 2) % 3]
+            dq = math.hypot(p[0] - q[0], p[1] - q[1])
+            dr = math.hypot(p[0] - r[0], p[1] - r[1])
+            dqr = math.hypot(q[0] - r[0], q[1] - r[1])
+            max_side = max(max_side, dq, dr, dqr)
+            diffs.append((abs(dq - dr), i))
+        if max_side <= 1e-6:
+            return []
+        min_diff = min(d for d, _ in diffs)
+        # Keep a unique apex for isosceles/general arrowheads; allow all tied apexes for equilateral shapes.
+        apex_indices = [i for d, i in diffs if d <= min_diff + 1e-3 * max_side]
+        dirs = []
+        for idx in apex_indices:
+            tip = verts[idx]
+            q = verts[(idx + 1) % 3]
+            r = verts[(idx + 2) % 3]
+            mid_x = (q[0] + r[0]) / 2.0
+            mid_y = (q[1] + r[1]) / 2.0
+            u = _unit_vec(tip[0] - mid_x, tip[1] - mid_y)
+            if u is not None:
+                dirs.append(u)
+        return dirs
+
+    if n == 4:
+        best = None
+        for a, b, w1, w2 in ((0, 2, 1, 3), (1, 3, 0, 2)):
+            pa, pb, p1, p2 = verts[a], verts[b], verts[w1], verts[w2]
+            da = abs(math.hypot(pa[0] - p1[0], pa[1] - p1[1]) - math.hypot(pa[0] - p2[0], pa[1] - p2[1]))
+            db = abs(math.hypot(pb[0] - p1[0], pb[1] - p1[1]) - math.hypot(pb[0] - p2[0], pb[1] - p2[1]))
+            wing_span = math.hypot(p1[0] - p2[0], p1[1] - p2[1])
+            if wing_span <= 1e-6:
+                continue
+            mid_x = (p1[0] + p2[0]) / 2.0
+            mid_y = (p1[1] + p2[1]) / 2.0
+            dist_a = math.hypot(pa[0] - mid_x, pa[1] - mid_y)
+            dist_b = math.hypot(pb[0] - mid_x, pb[1] - mid_y)
+            if abs(dist_a - dist_b) <= 1e-3 * max(1.0, dist_a, dist_b):
+                continue
+            tip = pa if dist_a > dist_b else pb
+            sym_err = da + db
+            if best is None or sym_err < best[0]:
+                u = _unit_vec(tip[0] - mid_x, tip[1] - mid_y)
+                if u is not None:
+                    best = (sym_err, u)
+        return [best[1]] if best is not None else []
+
+    cx = sum(p[0] for p in verts) / n
+    cy = sum(p[1] for p in verts) / n
+    dists = sorted(((math.hypot(p[0] - cx, p[1] - cy), p) for p in verts), key=lambda item: -item[0])
+    if len(dists) >= 2 and dists[0][0] > dists[1][0] * 1.10:
+        u = _unit_vec(dists[0][1][0] - cx, dists[0][1][1] - cy)
+        return [u] if u is not None else []
+    return []
+
+
 def extract_svg_geometry(svg_path):
     tree = ET.parse(svg_path)
     root = tree.getroot()
@@ -2103,6 +2192,7 @@ def extract_svg_geometry(svg_path):
                     "cx": float(np.mean(xs)),
                     "cy": float(np.mean(ys)),
                     "bbox": (min(xs), min(ys), max(xs), max(ys)),
+                    "points": [(float(px), float(py)) for px, py in tpts],
                     "role": role,
                 }
             )
@@ -2270,26 +2360,52 @@ def _match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, sx, sy, vb_x,
         used_sc.add(si)
 
     # Match arrowheads for reference connectors that exhibited an arrowhead hint.
+    # Require both proximity to the reference TIP end (rc["end"], not tail rc["start"])
+    # and directional alignment between the SVG arrowhead polygon and rc["end"] - rc["start"].
     ref_arrows = [rc for rc in ref_conns if rc.get("has_arrowhead_hint")]
-    scaled_heads = [
-        ((ah["cx"] - vb_x) * sx, (ah["cy"] - vb_y) * sy, ah["id"])
-        for ah in svg_arrows
-    ]
+    arrow_tol = max(24.0, 0.03 * max_side)
+    scaled_heads = []
+    for ah in svg_arrows:
+        hx = (ah["cx"] - vb_x) * sx
+        hy = (ah["cy"] - vb_y) * sy
+        scaled_pts = [((px - vb_x) * sx, (py - vb_y) * sy) for px, py in ah.get("points", ())]
+        dirs = _arrowhead_directions(scaled_pts)
+        scaled_heads.append((hx, hy, ah["id"], dirs))
     arrow_pairs = []
+    direction_rejected = set()
+    reversed_candidates = []
     for ri, rc in enumerate(ref_arrows):
         rx1, ry1 = rc["start"]
         rx2, ry2 = rc["end"]
-        for ai, (hx, hy, _) in enumerate(scaled_heads):
-            d = min(math.hypot(hx - rx2, hy - ry2), math.hypot(hx - rx1, hy - ry1))
-            if d <= max(24.0, 0.03 * max_side):
-                arrow_pairs.append((d, ri, ai))
-    arrow_pairs.sort(key=lambda item: (item[0], item[1], item[2]))
+        ref_dir = _unit_vec(rx2 - rx1, ry2 - ry1)
+        for ai, (hx, hy, _, dirs) in enumerate(scaled_heads):
+            d_tip = math.hypot(hx - rx2, hy - ry2)
+            d_tail = math.hypot(hx - rx1, hy - ry1)
+            if d_tip > arrow_tol or d_tip > d_tail:
+                continue
+            if ref_dir is None or not dirs:
+                direction_rejected.add((ri, ai))
+                continue
+            best_dot = max(sd[0] * ref_dir[0] + sd[1] * ref_dir[1] for sd in dirs)
+            if best_dot < ARROW_DIR_COS_MIN:
+                direction_rejected.add((ri, ai))
+                if best_dot < ARROW_DIR_REVERSED_COS_MAX:
+                    reversed_candidates.append((ri, ai))
+                continue
+            arrow_pairs.append((d_tip, -best_dot, ri, ai))
+    arrow_pairs.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     used_ra, used_sa = set(), set()
-    for _, ri, ai in arrow_pairs:
+    for _, _, ri, ai in arrow_pairs:
         if ri in used_ra or ai in used_sa:
             continue
         used_ra.add(ri)
         used_sa.add(ai)
+    arrow_direction_rejected_count = len(
+        {(ri, ai) for ri, ai in direction_rejected if ri not in used_ra and ai not in used_sa}
+    )
+    arrow_reversed_count = len(
+        {(ri, ai) for ri, ai in reversed_candidates if ri not in used_ra and ai not in used_sa}
+    )
 
     return {
         "reference_connector_count": len(ref_conns),
@@ -2300,6 +2416,8 @@ def _match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, sx, sy, vb_x,
         "svg_arrow_count": len(scaled_heads),
         "matched_arrow_count": len(used_ra),
         "arrow_match_rate": round(len(used_ra) / len(ref_arrows), 4) if ref_arrows else 1.0,
+        "arrow_direction_rejected_count": arrow_direction_rejected_count,
+        "arrow_reversed_count": arrow_reversed_count,
     }
 
 
@@ -2541,6 +2659,8 @@ def compare_svg_to_reference(
         fail_reasons.append("connector_match_rate")
     if conn_stats["reference_arrow_count"] > 0 and conn_stats["arrow_match_rate"] < 0.70:
         fail_reasons.append("arrow_match_rate")
+    if conn_stats.get("arrow_reversed_count", 0) > 0:
+        fail_reasons.append("arrow_direction_mismatch")
     if text_stats["reference_text_count"] > 0 and text_stats["text_match_rate"] < 0.70:
         fail_reasons.append("text_match_rate")
 

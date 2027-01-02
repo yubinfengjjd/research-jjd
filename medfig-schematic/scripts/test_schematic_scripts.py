@@ -346,7 +346,7 @@ def test_round_pack_needs_one_block(tmp_path, spec_file):
     work = spec_file.parent
     (work / "round4.md").write_text("no prompt here", encoding="utf-8")
     with pytest.raises(SystemExit):
-        round_pack.pack(work, 4)
+        round_pack.pack(work, 4, manual_external=True)
 
 
 def test_round_pack_does_not_overwrite(tmp_path, spec_file):
@@ -380,6 +380,61 @@ def test_autonomous_round_cap_blocks_round_4(tmp_path, spec_file, capsys):
     assert "exceeds max_rounds=3" in capsys.readouterr().err
     assert not (work / "round4_output.png").exists()
     assert not (work / "loop_state.json").exists()
+
+
+def _dir_snapshot(root: Path) -> dict[str, tuple[int, int]]:
+    snap = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            st = p.stat()
+            snap[str(p.relative_to(root))] = (st.st_size, st.st_mtime_ns)
+    return snap
+
+
+def test_autonomous_hard_cap_blocks_override_with_zero_writes(tmp_path, spec_file, capsys):
+    work = spec_file.parent
+    _round(work, 1, FULL)
+    _round(work, 4, FULL)
+    img = _img(tmp_path / "r4_override.png", 900, 600, CLASS_BLOCKS)
+    before = _dir_snapshot(work)
+
+    cases = [
+        ["--dir", str(work), "--round", "4", "--autonomous", "--max-rounds", "4", "--record-output", str(img)],
+        ["--dir", str(work), "--round", "1", "--autonomous", "--max-rounds", "4"],
+        ["--dir", str(work), "--round", "4"],
+        ["--dir", str(work), "--round", "1", "--max-rounds", "4"],
+    ]
+    for argv in cases:
+        rc = round_pack.main(argv)
+        err = capsys.readouterr().err
+        assert rc == 2, f"{argv} returned {rc}, stderr={err}"
+        assert "hard autonomous cap of 3" in err, f"{argv} stderr={err}"
+        assert _dir_snapshot(work) == before, f"{argv} modified work dir"
+
+    with pytest.raises(round_pack.GateBlockedError, match="hard autonomous cap of 3"):
+        round_pack.pack(work, 4)
+    with pytest.raises(round_pack.GateBlockedError, match="hard autonomous cap of 3"):
+        round_pack.record_output(work, 4, img, autonomous=True, max_rounds=4)
+    assert _dir_snapshot(work) == before
+
+
+def test_manual_external_preserves_custom_rounds_above_3(tmp_path, spec_file, capsys):
+    work = spec_file.parent
+    _round(work, 4, FULL)
+    rc = round_pack.main(["--dir", str(work), "--round", "4", "--manual-external", "--max-rounds", "4"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "ready" in out
+    assert (work / "round4_upload" / "prompt.txt").is_file()
+    assert not (work / "loop_state.json").exists()
+
+    img = _img(tmp_path / "r4_manual.png", 900, 600, CLASS_BLOCKS)
+    rc = round_pack.main([
+        "--dir", str(work), "--round", "4", "--manual-external", "--max-rounds", "4",
+        "--record-output", str(img),
+    ])
+    assert rc == 0
+    assert (work / "round4_output.png").is_file()
 
 
 def test_autonomous_loop_record_output_and_handoff(tmp_path, spec_file, capsys):

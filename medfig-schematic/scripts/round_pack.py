@@ -13,8 +13,8 @@ Layout of the work directory (outside the project):
   signoff_summary.md          single-gate summary for owner sign-off before medfig-illustrator
 
 Usage:
-  Manual external mode (backward compatible default):
-    python round_pack.py --dir <work> --round N [--manual-external] [--prev-output <png>]
+  Manual external mode (explicit legacy web copy-paste flow; allows custom >3 rounds):
+    python round_pack.py --dir <work> --round N --manual-external [--prev-output <png>]
                          [--upload <file> [--as <name>]] ... [--spec schematic.yaml] [--mode auto|full|edit]
 
   Autonomous closed-loop mode (built-in agent image tool or local/authorized hook, max 3 rounds):
@@ -48,6 +48,7 @@ import schematic_spec  # noqa: E402
 BLOCK = re.compile(r"```text\n(.*?)```", re.S)
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 DEFAULT_MAX_ROUNDS = 3
+HARD_MAX_AUTONOMOUS_ROUNDS = 3
 
 
 def extract_prompt(md_text):
@@ -125,23 +126,41 @@ class GateBlockedError(ValueError):
     """Raised when a mandatory closed-loop or handoff gate blocks progress (CLI exit 2)."""
 
 
-def _check_round_cap(n: int, autonomous: bool, max_rounds: int) -> None:
+def _check_round_cap(n: int, autonomous: bool, max_rounds: int, manual_external: bool = False) -> None:
     if n < 1:
         raise GateBlockedError(f"round must be >= 1, got {n}")
     if max_rounds < 1:
         raise GateBlockedError(f"max_rounds must be >= 1, got {max_rounds}")
+    if manual_external:
+        return
+    if max_rounds > HARD_MAX_AUTONOMOUS_ROUNDS:
+        raise GateBlockedError(
+            f"max_rounds={max_rounds} exceeds hard autonomous cap of {HARD_MAX_AUTONOMOUS_ROUNDS}: "
+            "stop internal iteration at 3 rounds (or pass --manual-external for legacy manual web rounds)"
+        )
     if autonomous and n > max_rounds:
         raise GateBlockedError(
             f"autonomous round {n} exceeds max_rounds={max_rounds}: "
             "stop internal iteration and present the best evaluated draft to the owner"
         )
+    if n > max_rounds:
+        raise GateBlockedError(
+            f"round {n} exceeds max_rounds={max_rounds} (hard autonomous cap of {HARD_MAX_AUTONOMOUS_ROUNDS}): "
+            "stop internal iteration or pass --manual-external for legacy manual web rounds"
+        )
+    if n > HARD_MAX_AUTONOMOUS_ROUNDS:
+        raise GateBlockedError(
+            f"round {n} exceeds hard autonomous cap of {HARD_MAX_AUTONOMOUS_ROUNDS}: "
+            "stop internal iteration or pass --manual-external for legacy manual web rounds"
+        )
 
 
 def pack(work, n, prev_output=None, uploads=(), spec_path=None, mode="auto", force=False,
-         autonomous=False, max_rounds=DEFAULT_MAX_ROUNDS, generator_cmd=None):
+         autonomous=False, max_rounds=DEFAULT_MAX_ROUNDS, generator_cmd=None,
+         manual_external=False):
     """Return (ready, lines). ``uploads`` = [(src, name_or_None)]."""
     work = Path(work)
-    _check_round_cap(n, autonomous, max_rounds)
+    _check_round_cap(n, autonomous, max_rounds, manual_external=manual_external)
     md = work / f"round{n}.md"
     if not md.is_file():
         raise SystemExit(f"{md} not found: write the round file first")
@@ -221,6 +240,7 @@ def pack(work, n, prev_output=None, uploads=(), spec_path=None, mode="auto", for
                 ok_img, rec_lines = record_output(
                     work, n, staged_out, spec_path=spec_path, force=True,
                     max_rounds=max_rounds, autonomous=autonomous,
+                    manual_external=manual_external,
                 )
                 lines.extend(rec_lines)
                 ready = ok_img
@@ -235,10 +255,11 @@ def pack(work, n, prev_output=None, uploads=(), spec_path=None, mode="auto", for
 
 
 def record_output(work, n, image_path, spec_path=None, force=False,
-                  max_rounds=DEFAULT_MAX_ROUNDS, autonomous=False):
+                  max_rounds=DEFAULT_MAX_ROUNDS, autonomous=False,
+                  manual_external=False):
     """Archive round N generated image and run image_check.py against schematic.yaml."""
     work = Path(work)
-    _check_round_cap(n, autonomous, max_rounds)
+    _check_round_cap(n, autonomous, max_rounds, manual_external=manual_external)
     src = Path(image_path)
     if not src.is_file():
         raise SystemExit(f"generated output {src} not found")
@@ -411,7 +432,7 @@ def main(argv=None):
     ap.add_argument("--autonomous", action="store_true",
                     help="Run closed-loop autonomous packaging (enforces --max-rounds and records loop_state.json)")
     ap.add_argument("--max-rounds", type=int, default=DEFAULT_MAX_ROUNDS,
-                    help="Maximum autonomous internal iterations before stopping (default 3)")
+                    help="Maximum internal iterations (hard-capped at 3 unless --manual-external is set)")
     ap.add_argument("--generator-cmd",
                     help="Optional local/authorized generator command template with {prompt_file} {output_image} {upload_dir} {round}")
     ap.add_argument("--record-output",
@@ -427,11 +448,11 @@ def main(argv=None):
         ap.error("more --as than --upload")
 
     try:
-        _check_round_cap(a.round, a.autonomous, a.max_rounds)
+        _check_round_cap(a.round, a.autonomous, a.max_rounds, manual_external=a.manual_external)
         if a.record_output:
             ok, lines = record_output(
                 a.dir, a.round, a.record_output, a.spec, a.force, a.max_rounds,
-                autonomous=a.autonomous,
+                autonomous=a.autonomous, manual_external=a.manual_external,
             )
             print("\n".join(lines))
             return 0 if ok else 1
@@ -445,6 +466,7 @@ def main(argv=None):
         ready, lines = pack(
             a.dir, a.round, a.prev_output, list(zip(a.upload, names)), a.spec, a.mode, a.force,
             autonomous=a.autonomous, max_rounds=a.max_rounds, generator_cmd=a.generator_cmd,
+            manual_external=a.manual_external,
         )
         print("\n".join(lines))
         return 0 if ready else 1

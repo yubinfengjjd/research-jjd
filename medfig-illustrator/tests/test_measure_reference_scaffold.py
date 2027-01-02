@@ -468,6 +468,113 @@ class PaletteAndCompareTest(unittest.TestCase):
         self.assertIn("arrow_match_rate", report["fail_reasons"])
         self.assertNotIn("text_match_rate", report["fail_reasons"])
 
+    def _transform_arrowheads_svg(self, mode):
+        import xml.etree.ElementTree as ET
+
+        ET.register_namespace("", "http://www.w3.org/2000/svg")
+        root = ET.fromstring(accurate_svg())
+        for idx, elem in enumerate(root.iter()):
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag != "polygon":
+                continue
+            pts = [tuple(float(v) for v in p.split(",")) for p in elem.attrib["points"].split()]
+            cx = sum(p[0] for p in pts) / len(pts)
+            cy = sum(p[1] for p in pts) / len(pts)
+            if mode == "flip_vertices":
+                elem.attrib["points"] = " ".join(f"{2 * cx - x:.7f},{2 * cy - y:.7f}" for x, y in pts)
+            elif mode == "rotate_180":
+                elem.attrib["transform"] = f"rotate(180 {cx:.7f} {cy:.7f})"
+            elif mode == "rotate_90":
+                elem.attrib["transform"] = f"rotate(90 {cx:.7f} {cy:.7f})"
+            elif mode == "matrix_180":
+                elem.attrib["transform"] = f"matrix(-1 0 0 -1 {2 * cx:.7f} {2 * cy:.7f})"
+            elif mode == "flip_first_only" and idx == next(
+                i for i, e in enumerate(root.iter()) if e.tag.rsplit("}", 1)[-1] == "polygon"
+            ):
+                elem.attrib["points"] = " ".join(f"{2 * cx - x:.7f},{2 * cy - y:.7f}" for x, y in pts)
+            elif mode == "move_to_tail":
+                # Shift arrowhead back to the shaft tail while keeping rightward orientation.
+                elem.attrib["transform"] = "translate(-72 0)"
+        return ET.tostring(root, encoding="unicode")
+
+    def test_compare_reversed_and_rotated_arrowheads_fail_red_light(self):
+        reference = self.tmp / "reference.png"
+        write_reference(reference)
+        for mode, expect_reversed in (
+            ("flip_vertices", True),
+            ("rotate_180", True),
+            ("matrix_180", True),
+            ("rotate_90", False),
+            ("move_to_tail", False),
+        ):
+            with self.subTest(mode=mode):
+                svg = self.tmp / f"arrows-{mode}.svg"
+                svg.write_text(self._transform_arrowheads_svg(mode), encoding="utf-8")
+                report_path = self.tmp / f"arrows-{mode}-report.json"
+                proc = run_cli([
+                    "compare",
+                    "--reference", str(reference),
+                    "--svg", str(svg),
+                    "--report", str(report_path),
+                ])
+                self.assertEqual(proc.returncode, 2, f"{mode}: {proc.stdout}\n{proc.stderr}")
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertEqual(report["status"], "FAIL")
+                self.assertEqual(report["matched_arrow_count"], 0, report)
+                self.assertIn("arrow_match_rate", report["fail_reasons"])
+                if expect_reversed:
+                    self.assertIn("arrow_direction_mismatch", report["fail_reasons"])
+
+    def test_compare_single_reversed_arrowhead_fails_red_light(self):
+        reference = self.tmp / "reference.png"
+        write_reference(reference)
+        svg = self.tmp / "arrows-one-reversed.svg"
+        svg.write_text(self._transform_arrowheads_svg("flip_first_only"), encoding="utf-8")
+        report_path = self.tmp / "arrows-one-reversed-report.json"
+        proc = run_cli([
+            "compare",
+            "--reference", str(reference),
+            "--svg", str(svg),
+            "--report", str(report_path),
+        ])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["matched_arrow_count"], 2)
+        self.assertIn("arrow_direction_mismatch", report["fail_reasons"])
+
+    def test_compare_closed_path_dart_and_transformed_forward_arrowheads_pass(self):
+        reference = self.tmp / "reference.png"
+        write_reference(reference)
+        svg_text = accurate_svg()
+        # Arrow 1: closed triangular <path>; Arrow 2: 4-point chevron dart <path>;
+        # Arrow 3: polygon defined at origin positioned with translate + rotate(0).
+        svg_text = svg_text.replace(
+            '<polygon id="arrow-1-head" points="420,155 409,148 409,162" fill="#4D4D4D" data-collision-role="arrow"/>',
+            '<path id="arrow-1-head" d="M 420 155 L 409 148 L 409 162 Z" fill="#4D4D4D" data-collision-role="arrow"/>',
+        )
+        svg_text = svg_text.replace(
+            '<polygon id="arrow-2-head" points="770,155 759,148 759,162" fill="#4D4D4D" data-collision-role="arrow"/>',
+            '<path id="arrow-2-head" d="M 770 155 L 759 148 L 762 155 L 759 162 Z" fill="#4D4D4D" data-collision-role="arrow"/>',
+        )
+        svg_text = svg_text.replace(
+            '<polygon id="arrow-3-head" points="420,445 409,438 409,452" fill="#4D4D4D" data-collision-role="arrow"/>',
+            '<polygon id="arrow-3-head" points="11,0 0,-7 0,7" transform="translate(409 445) rotate(0)" fill="#4D4D4D" data-collision-role="arrow"/>',
+        )
+        svg = self.tmp / "arrows-forward-variants.svg"
+        svg.write_text(svg_text, encoding="utf-8")
+        report_path = self.tmp / "arrows-forward-variants-report.json"
+        proc = run_cli([
+            "compare",
+            "--reference", str(reference),
+            "--svg", str(svg),
+            "--report", str(report_path),
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["matched_arrow_count"], 3)
+
     def test_compare_r8_intentional_recolor_passes_with_spec(self):
         reference = self.tmp / "drifted-blue.png"
         write_blue_reference(reference, fill="#5190FB")
