@@ -365,11 +365,21 @@ def test_round_pack_without_spec(tmp_path):
     assert ready and any("not checked" in l for l in lines)
 
 
-def test_autonomous_round_cap_blocks_round_4(tmp_path, spec_file):
+def test_autonomous_round_cap_blocks_round_4(tmp_path, spec_file, capsys):
     work = spec_file.parent
     _round(work, 4, FULL)
-    with pytest.raises(SystemExit, match="exceeds max_rounds=3"):
+    with pytest.raises(round_pack.GateBlockedError, match="exceeds max_rounds=3"):
         round_pack.pack(work, 4, autonomous=True, max_rounds=3)
+
+    img = _img(tmp_path / "r4.png", 900, 600, CLASS_BLOCKS)
+    rc = round_pack.main([
+        "--dir", str(work), "--round", "4", "--autonomous", "--max-rounds", "3",
+        "--record-output", str(img),
+    ])
+    assert rc == 2
+    assert "exceeds max_rounds=3" in capsys.readouterr().err
+    assert not (work / "round4_output.png").exists()
+    assert not (work / "loop_state.json").exists()
 
 
 def test_autonomous_loop_record_output_and_handoff(tmp_path, spec_file, capsys):
@@ -435,11 +445,57 @@ def test_autonomous_generator_cmd_hook(tmp_path, spec_file):
     assert (work / "round1_image_check.json").is_file()
 
 
-def test_prepare_handoff_blocks_on_bad_aspect(tmp_path, spec_file):
+def test_autonomous_generator_cmd_rejects_stale_output_on_noop(tmp_path, spec_file, capsys):
     work = spec_file.parent
     _round(work, 1, FULL)
+    stale = _img(work / "round1_output.png", 900, 600, CLASS_BLOCKS)
+    stale_bytes = stale.read_bytes()
+    noop_gen = tmp_path / "noop_gen.py"
+    noop_gen.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    cmd_tpl = f'"{sys.executable}" "{noop_gen}"'
+    rc = round_pack.main([
+        "--dir", str(work), "--round", "1", "--autonomous", "--max-rounds", "3",
+        "--generator-cmd", cmd_tpl,
+    ])
+    assert rc == 2
+    assert "fresh output image" in capsys.readouterr().err
+    assert stale.read_bytes() == stale_bytes
+    assert not (work / "round1_image_check.json").exists()
+
+
+def test_prepare_handoff_blocks_on_bad_aspect(tmp_path, spec_file, capsys):
+    work = spec_file.parent
+    facts = "## 结构事实\n| 事实 | 出处 |\n|---|---|\n| 12 blocks | model.py:ViTEncoder |\n"
+    _round(work, 1, FULL, extra_header=facts)
     _img(work / "round1_output.png", 500, 500, CLASS_BLOCKS)
-    ok, lines = round_pack.prepare_handoff(work, 1)
-    assert not ok
-    assert any("HANDOFF_BLOCKED" in l for l in lines)
+    rc = round_pack.main(["--dir", str(work), "--round", "1", "--prepare-handoff"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "HANDOFF_BLOCKED" in out
+    assert not (work / "illustrator_handoff.json").exists()
+    assert not (work / "signoff_summary.md").exists()
+
+
+def test_prepare_handoff_blocks_missing_structural_facts(tmp_path, spec_file, capsys):
+    work = spec_file.parent
+    _round(work, 1, FULL)
+    _img(work / "round1_output.png", 900, 600, CLASS_BLOCKS)
+    rc = round_pack.main(["--dir", str(work), "--round", "1", "--prepare-handoff"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "HANDOFF_BLOCKED" in out
+    assert "facts_errors=1" in out
+    assert not (work / "illustrator_handoff.json").exists()
+    assert not (work / "signoff_summary.md").exists()
+
+
+def test_prepare_handoff_blocks_empty_structural_facts_heading(tmp_path, spec_file, capsys):
+    work = spec_file.parent
+    _round(work, 1, FULL, extra_header="## 结构事实\n\n")
+    _img(work / "round1_output.png", 900, 600, CLASS_BLOCKS)
+    rc = round_pack.main(["--dir", str(work), "--round", "1", "--prepare-handoff"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "HANDOFF_BLOCKED" in out
+    assert "facts_errors=1" in out
     assert not (work / "illustrator_handoff.json").exists()

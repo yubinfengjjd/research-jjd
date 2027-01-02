@@ -35,6 +35,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -112,19 +113,35 @@ def _extract_structural_facts(work: Path) -> str:
     if not r1.is_file():
         return ""
     text = r1.read_text(encoding="utf-8")
-    m = re.search(r"(^##+\s*.*结构事实.*?)(?=^##+\s|\Z)", text, re.M | re.S)
-    return m.group(1).strip() if m else ""
+    m = re.search(r"^##+\s*.*结构事实.*?\n(.*?)(?=^##+\s|^```|\Z)", text, re.M | re.S)
+    if not m:
+        return ""
+    if not m.group(1).strip():
+        return ""
+    return m.group(0).strip()
+
+
+class GateBlockedError(ValueError):
+    """Raised when a mandatory closed-loop or handoff gate blocks progress (CLI exit 2)."""
+
+
+def _check_round_cap(n: int, autonomous: bool, max_rounds: int) -> None:
+    if n < 1:
+        raise GateBlockedError(f"round must be >= 1, got {n}")
+    if max_rounds < 1:
+        raise GateBlockedError(f"max_rounds must be >= 1, got {max_rounds}")
+    if autonomous and n > max_rounds:
+        raise GateBlockedError(
+            f"autonomous round {n} exceeds max_rounds={max_rounds}: "
+            "stop internal iteration and present the best evaluated draft to the owner"
+        )
 
 
 def pack(work, n, prev_output=None, uploads=(), spec_path=None, mode="auto", force=False,
          autonomous=False, max_rounds=DEFAULT_MAX_ROUNDS, generator_cmd=None):
     """Return (ready, lines). ``uploads`` = [(src, name_or_None)]."""
     work = Path(work)
-    if autonomous and n > max_rounds:
-        raise SystemExit(
-            f"autonomous round {n} exceeds max_rounds={max_rounds}: "
-            "stop internal iteration and present the best evaluated draft to the owner"
-        )
+    _check_round_cap(n, autonomous, max_rounds)
     md = work / f"round{n}.md"
     if not md.is_file():
         raise SystemExit(f"{md} not found: write the round file first")
@@ -179,26 +196,34 @@ def pack(work, n, prev_output=None, uploads=(), spec_path=None, mode="auto", for
             "packed_at": _utc_now(),
         }, max_rounds=max_rounds)
         if ready and generator_cmd:
-            out_img = work / f"round{n}_output.png"
-            formatted = generator_cmd.format(
-                prompt_file=str(prompt_file),
-                output_image=str(out_img),
-                upload_dir=str(up),
-                round=n,
-            )
-            raw_tokens = shlex.split(formatted, posix=(sys.platform != "win32"))
-            cmd = [
-                tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
-                for tok in raw_tokens
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if proc.returncode != 0 or not out_img.is_file():
-                detail = (proc.stderr or proc.stdout or "no output image produced").strip()
-                lines.append(f"ERROR: generator hook failed (exit {proc.returncode}): {detail}")
-                return False, lines
-            ok_img, rec_lines = record_output(work, n, out_img, spec_path=spec_path, force=True, max_rounds=max_rounds)
-            lines.extend(rec_lines)
-            ready = ok_img
+            # Stage into a fresh per-invocation directory so an existing roundN_output.png
+            # can never be silently reused when a generator hook exits 0 without writing.
+            with tempfile.TemporaryDirectory(dir=str(work), prefix=f".round{n}_gen_") as gen_tmp:
+                staged_out = Path(gen_tmp) / f"round{n}_output.png"
+                formatted = generator_cmd.format(
+                    prompt_file=str(prompt_file),
+                    output_image=str(staged_out),
+                    upload_dir=str(up),
+                    round=n,
+                )
+                raw_tokens = shlex.split(formatted, posix=(sys.platform != "win32"))
+                cmd = [
+                    tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+                    for tok in raw_tokens
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode != 0 or not staged_out.is_file() or staged_out.stat().st_size == 0:
+                    detail = (proc.stderr or proc.stdout or "generator exited without writing a new output image").strip()
+                    raise GateBlockedError(
+                        f"generator hook did not produce a fresh output image for round {n} "
+                        f"(exit {proc.returncode}): {detail}"
+                    )
+                ok_img, rec_lines = record_output(
+                    work, n, staged_out, spec_path=spec_path, force=True,
+                    max_rounds=max_rounds, autonomous=autonomous,
+                )
+                lines.extend(rec_lines)
+                ready = ok_img
         elif ready:
             lines.append(
                 f"AUTONOMOUS_READY|round={n}/{max_rounds}|mode={m}|prompt={prompt_file}|"
@@ -209,9 +234,11 @@ def pack(work, n, prev_output=None, uploads=(), spec_path=None, mode="auto", for
     return ready, lines
 
 
-def record_output(work, n, image_path, spec_path=None, force=False, max_rounds=DEFAULT_MAX_ROUNDS):
+def record_output(work, n, image_path, spec_path=None, force=False,
+                  max_rounds=DEFAULT_MAX_ROUNDS, autonomous=False):
     """Archive round N generated image and run image_check.py against schematic.yaml."""
     work = Path(work)
+    _check_round_cap(n, autonomous, max_rounds)
     src = Path(image_path)
     if not src.is_file():
         raise SystemExit(f"generated output {src} not found")
@@ -278,20 +305,23 @@ def prepare_handoff(work, n, spec_path=None):
     img_issues, img_rep = image_check.analyse(size, px, spec)
     img_errors = [msg for lv, msg in img_issues if lv == "ERROR"]
     img_warnings = [msg for lv, msg in img_issues if lv == "WARN"]
+    facts_md = _extract_structural_facts(work)
 
     lines = []
     for err in prompt_errors:
         lines.append(f"ERROR (prompt): {err}")
     for err in img_errors:
         lines.append(f"ERROR (image): {err}")
-    if prompt_errors or img_errors:
+    if not facts_md:
+        lines.append("ERROR (facts): missing non-empty '## 结构事实' section in round1.md (verify code/config before handoff)")
+    if prompt_errors or img_errors or not facts_md:
         lines.append(
             f"HANDOFF_BLOCKED|prompt_errors={len(prompt_errors)}|image_errors={len(img_errors)}"
+            f"|facts_errors={0 if facts_md else 1}"
         )
         return False, lines
 
     img_sha = _sha256_file(out_img)
-    facts_md = _extract_structural_facts(work)
     handoff = {
         "schema_version": "1.0",
         "created_at": _utc_now(),
@@ -396,23 +426,31 @@ def main(argv=None):
     if len(a.as_) > len(a.upload):
         ap.error("more --as than --upload")
 
-    if a.record_output:
-        ok, lines = record_output(a.dir, a.round, a.record_output, a.spec, a.force, a.max_rounds)
-        print("\n".join(lines))
-        return 0 if ok else 1
+    try:
+        _check_round_cap(a.round, a.autonomous, a.max_rounds)
+        if a.record_output:
+            ok, lines = record_output(
+                a.dir, a.round, a.record_output, a.spec, a.force, a.max_rounds,
+                autonomous=a.autonomous,
+            )
+            print("\n".join(lines))
+            return 0 if ok else 1
 
-    if a.prepare_handoff:
-        ok, lines = prepare_handoff(a.dir, a.round, a.spec)
-        print("\n".join(lines))
-        return 0 if ok else 1
+        if a.prepare_handoff:
+            ok, lines = prepare_handoff(a.dir, a.round, a.spec)
+            print("\n".join(lines))
+            return 0 if ok else 2
 
-    names = a.as_ + [None] * (len(a.upload) - len(a.as_))
-    ready, lines = pack(
-        a.dir, a.round, a.prev_output, list(zip(a.upload, names)), a.spec, a.mode, a.force,
-        autonomous=a.autonomous, max_rounds=a.max_rounds, generator_cmd=a.generator_cmd,
-    )
-    print("\n".join(lines))
-    return 0 if ready else 1
+        names = a.as_ + [None] * (len(a.upload) - len(a.as_))
+        ready, lines = pack(
+            a.dir, a.round, a.prev_output, list(zip(a.upload, names)), a.spec, a.mode, a.force,
+            autonomous=a.autonomous, max_rounds=a.max_rounds, generator_cmd=a.generator_cmd,
+        )
+        print("\n".join(lines))
+        return 0 if ready else 1
+    except GateBlockedError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

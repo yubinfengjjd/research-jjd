@@ -1977,6 +1977,74 @@ def parse_rect_path(d):
     return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
 
 
+def parse_path_segments(d):
+    """Extract approximate linear segments from non-rectangular SVG path data."""
+    tokens = re.findall(r"[AaCcHhLlMmQqSsTtVvZz]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", d or "")
+    if not tokens:
+        return [], False
+    arity = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "T": 2, "A": 7, "Z": 0}
+    segments = []
+    i = 0
+    cmd = None
+    x = y = 0.0
+    start = None
+    closed = False
+    while i < len(tokens):
+        if re.fullmatch(r"[A-Za-z]", tokens[i]):
+            cmd = tokens[i]
+            i += 1
+            if cmd in "Zz":
+                if start is not None and (abs(x - start[0]) > 1e-6 or abs(y - start[1]) > 1e-6):
+                    segments.append((x, y, start[0], start[1]))
+                    x, y = start
+                closed = True
+                continue
+        if cmd is None:
+            break
+        upper = cmd.upper()
+        count = arity[upper]
+        if i + count > len(tokens):
+            break
+        try:
+            vals = [float(tokens[i + k]) for k in range(count)]
+        except ValueError:
+            break
+        i += count
+        rel = cmd.islower()
+        nx, ny = x, y
+        if upper == "M":
+            nx, ny = (x + vals[0], y + vals[1]) if rel else (vals[0], vals[1])
+            start = (nx, ny)
+            x, y = nx, ny
+            cmd = "l" if rel else "L"
+            continue
+        if upper == "L" or upper == "T":
+            nx, ny = (x + vals[0], y + vals[1]) if rel else (vals[0], vals[1])
+        elif upper == "H":
+            nx = x + vals[0] if rel else vals[0]
+        elif upper == "V":
+            ny = y + vals[0] if rel else vals[0]
+        elif upper == "C":
+            nx, ny = (x + vals[4], y + vals[5]) if rel else (vals[4], vals[5])
+        elif upper in ("S", "Q"):
+            nx, ny = (x + vals[2], y + vals[3]) if rel else (vals[2], vals[3])
+        elif upper == "A":
+            nx, ny = (x + vals[5], y + vals[6]) if rel else (vals[5], vals[6])
+        if abs(nx - x) > 1e-6 or abs(ny - y) > 1e-6:
+            segments.append((x, y, nx, ny))
+        x, y = nx, ny
+    return segments, closed
+
+
+def point_to_segment_distance(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / len_sq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
 def extract_svg_geometry(svg_path):
     tree = ET.parse(svg_path)
     root = tree.getroot()
@@ -1996,6 +2064,9 @@ def extract_svg_geometry(svg_path):
         raise ValueError("SVG has no usable viewBox or width/height")
 
     boxes = []
+    connectors = []
+    arrowheads = []
+    texts = []
 
     def transformed_bbox(x, y, w, h, matrix):
         pts = [mat_apply(matrix, x, y), mat_apply(matrix, x + w, y), mat_apply(matrix, x + w, y + h), mat_apply(matrix, x, y + h)]
@@ -2003,11 +2074,49 @@ def extract_svg_geometry(svg_path):
         ys = [p[1] for p in pts]
         return min(xs), min(ys), max(xs), max(ys)
 
-    def visit(element, matrix, inherited_style):
+    def add_segment(x1, y1, x2, y2, matrix, eid, role):
+        p1 = mat_apply(matrix, x1, y1)
+        p2 = mat_apply(matrix, x2, y2)
+        seg_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        if seg_len >= 2.0:
+            connectors.append(
+                {
+                    "id": eid,
+                    "x1": p1[0],
+                    "y1": p1[1],
+                    "x2": p2[0],
+                    "y2": p2[1],
+                    "length": seg_len,
+                    "role": role,
+                }
+            )
+
+    def add_arrowhead(pts, matrix, eid, role):
+        tpts = [mat_apply(matrix, px, py) for px, py in pts]
+        xs = [p[0] for p in tpts]
+        ys = [p[1] for p in tpts]
+        bw, bh = max(xs) - min(xs), max(ys) - min(ys)
+        if role == "arrow" or (max(bw, bh) <= 45.0 and len(tpts) <= 6):
+            arrowheads.append(
+                {
+                    "id": eid,
+                    "cx": float(np.mean(xs)),
+                    "cy": float(np.mean(ys)),
+                    "bbox": (min(xs), min(ys), max(xs), max(ys)),
+                    "role": role,
+                }
+            )
+
+    def visit(element, matrix, inherited_style, inherited_role):
         style = svg_style(element, inherited_style)
+        for key in ("font-size", "text-anchor"):
+            if element.get(key) is not None:
+                style[key] = element.get(key)
+        role = (element.get("data-collision-role") or inherited_role or "").strip().lower()
         local = parse_transform(element.get("transform"))
         current = mat_mul(matrix, local)
         tag = element.tag.rsplit("}", 1)[-1]
+        eid = element.get("id") or f"svg_{tag}_{len(boxes) + len(connectors) + len(texts) + 1:03d}"
         geom = None
         if tag == "rect":
             rw = parse_float(element.get("width"), 0.0)
@@ -2016,12 +2125,69 @@ def extract_svg_geometry(svg_path):
                 geom = (parse_float(element.get("x"), 0.0), parse_float(element.get("y"), 0.0), rw, rh)
         elif tag == "path":
             geom = parse_rect_path(element.get("d"))
+            if geom is None and role != "frame":
+                segs, closed = parse_path_segments(element.get("d"))
+                if closed and 3 <= len(segs) <= 6:
+                    pts = [(s[0], s[1]) for s in segs]
+                    add_arrowhead(pts, current, eid, role)
+                if not (closed and role == "arrow"):
+                    for s in segs:
+                        add_segment(s[0], s[1], s[2], s[3], current, eid, role)
+        elif tag == "line" and role != "frame":
+            add_segment(
+                parse_float(element.get("x1"), 0.0),
+                parse_float(element.get("y1"), 0.0),
+                parse_float(element.get("x2"), 0.0),
+                parse_float(element.get("y2"), 0.0),
+                current,
+                eid,
+                role,
+            )
+        elif tag == "polyline" and role != "frame":
+            vals = [float(v) for v in re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", element.get("points") or "")]
+            pts = list(zip(vals[::2], vals[1::2]))
+            for p1, p2 in zip(pts, pts[1:]):
+                add_segment(p1[0], p1[1], p2[0], p2[1], current, eid, role)
+        elif tag == "polygon" and role != "frame":
+            vals = [float(v) for v in re.findall(r"[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", element.get("points") or "")]
+            pts = list(zip(vals[::2], vals[1::2]))
+            if len(pts) >= 3:
+                add_arrowhead(pts, current, eid, role)
+        elif tag == "text":
+            content = re.sub(r"\s+", " ", "".join(element.itertext())).strip()
+            if content:
+                tx = parse_float(element.get("x"), 0.0)
+                ty = parse_float(element.get("y"), 0.0)
+                fsize = max(1.0, parse_float(style.get("font-size"), 14.0))
+                anchor = (style.get("text-anchor") or "start").strip().lower()
+                est_w = max(fsize * 0.6, len(content) * fsize * 0.56)
+                if anchor == "middle":
+                    x0 = tx - est_w / 2.0
+                elif anchor == "end":
+                    x0 = tx - est_w
+                else:
+                    x0 = tx
+                y0 = ty - fsize
+                xa, ya, xb, yb = transformed_bbox(x0, y0, est_w, fsize * 1.15, current)
+                texts.append(
+                    {
+                        "id": eid,
+                        "content": content,
+                        "x0": xa,
+                        "y0": ya,
+                        "x1": xb,
+                        "y1": yb,
+                    }
+                )
+            # Do not descend into tspan children as separate shapes
+            return
+
         if geom is not None:
             x, y, rw, rh = geom
             xa, ya, xb, yb = transformed_bbox(x, y, rw, rh, current)
             boxes.append(
                 {
-                    "id": element.get("id") or f"svg_{len(boxes) + 1:02d}",
+                    "id": eid,
                     "x0": xa,
                     "y0": ya,
                     "x1": xb,
@@ -2033,11 +2199,11 @@ def extract_svg_geometry(svg_path):
                 }
             )
         for child in list(element):
-            visit(child, current, style)
+            visit(child, current, style, role)
 
     # SVG's initial fill value is black; omitting fill is not the same as fill="none".
     root_style = svg_style(root, {"fill": "#000000", "stroke": None, "stroke-width": "1"})
-    visit(root, mat_identity(), root_style)
+    visit(root, mat_identity(), root_style, "")
 
     # Full-canvas backgrounds participate in aspect/canvas semantics, not panel matching.
     canvas_area = svg_w * svg_h
@@ -2052,6 +2218,126 @@ def extract_svg_geometry(svg_path):
         "width": svg_w,
         "height": svg_h,
         "boxes": filtered,
+        "connectors": connectors,
+        "arrowheads": arrowheads,
+        "texts": texts,
+    }
+
+
+def _match_connectors_and_arrows(ref_conns, svg_conns, svg_arrows, sx, sy, vb_x, vb_y, max_side):
+    tol = max(22.0, 0.03 * max_side)
+    scaled_segs = []
+    for seg in svg_conns:
+        x1 = (seg["x1"] - vb_x) * sx
+        y1 = (seg["y1"] - vb_y) * sy
+        x2 = (seg["x2"] - vb_x) * sx
+        y2 = (seg["y2"] - vb_y) * sy
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length >= 2.0:
+            scaled_segs.append((x1, y1, x2, y2, length, seg["id"]))
+
+    def angle_diff_deg(ax, ay, bx, by):
+        a = math.degrees(math.atan2(ay, ax)) % 180.0
+        b = math.degrees(math.atan2(by, bx)) % 180.0
+        d = abs(a - b)
+        return min(d, 180.0 - d)
+
+    conn_pairs = []
+    for ri, rc in enumerate(ref_conns):
+        rx1, ry1 = rc["start"]
+        rx2, ry2 = rc["end"]
+        rmx, rmy = (rx1 + rx2) / 2.0, (ry1 + ry2) / 2.0
+        rlen = max(1.0, math.hypot(rx2 - rx1, ry2 - ry1))
+        for si, (sx1, sy1, sx2, sy2, slen, _) in enumerate(scaled_segs):
+            if slen < 0.35 * rlen:
+                continue
+            if angle_diff_deg(rx2 - rx1, ry2 - ry1, sx2 - sx1, sy2 - sy1) > 25.0:
+                continue
+            smx, smy = (sx1 + sx2) / 2.0, (sy1 + sy2) / 2.0
+            d_mid = math.hypot(smx - rmx, smy - rmy)
+            d_seg = min(
+                point_to_segment_distance(rmx, rmy, sx1, sy1, sx2, sy2),
+                point_to_segment_distance(smx, smy, rx1, ry1, rx2, ry2),
+            )
+            if d_seg <= tol and d_mid <= max(tol, 0.45 * rlen):
+                conn_pairs.append((d_seg + 0.25 * d_mid, ri, si))
+    conn_pairs.sort(key=lambda item: (item[0], item[1], item[2]))
+    used_rc, used_sc = set(), set()
+    for _, ri, si in conn_pairs:
+        if ri in used_rc or si in used_sc:
+            continue
+        used_rc.add(ri)
+        used_sc.add(si)
+
+    # Match arrowheads for reference connectors that exhibited an arrowhead hint.
+    ref_arrows = [rc for rc in ref_conns if rc.get("has_arrowhead_hint")]
+    scaled_heads = [
+        ((ah["cx"] - vb_x) * sx, (ah["cy"] - vb_y) * sy, ah["id"])
+        for ah in svg_arrows
+    ]
+    arrow_pairs = []
+    for ri, rc in enumerate(ref_arrows):
+        rx1, ry1 = rc["start"]
+        rx2, ry2 = rc["end"]
+        for ai, (hx, hy, _) in enumerate(scaled_heads):
+            d = min(math.hypot(hx - rx2, hy - ry2), math.hypot(hx - rx1, hy - ry1))
+            if d <= max(24.0, 0.03 * max_side):
+                arrow_pairs.append((d, ri, ai))
+    arrow_pairs.sort(key=lambda item: (item[0], item[1], item[2]))
+    used_ra, used_sa = set(), set()
+    for _, ri, ai in arrow_pairs:
+        if ri in used_ra or ai in used_sa:
+            continue
+        used_ra.add(ri)
+        used_sa.add(ai)
+
+    return {
+        "reference_connector_count": len(ref_conns),
+        "svg_connector_count": len(scaled_segs),
+        "matched_connector_count": len(used_rc),
+        "connector_match_rate": round(len(used_rc) / len(ref_conns), 4) if ref_conns else 1.0,
+        "reference_arrow_count": len(ref_arrows),
+        "svg_arrow_count": len(scaled_heads),
+        "matched_arrow_count": len(used_ra),
+        "arrow_match_rate": round(len(used_ra) / len(ref_arrows), 4) if ref_arrows else 1.0,
+    }
+
+
+def _match_text_regions(ref_texts, svg_texts, sx, sy, vb_x, vb_y, max_side):
+    center_tol = max(28.0, 0.04 * max_side)
+    scaled_texts = [
+        {
+            "id": st["id"],
+            "x0": (st["x0"] - vb_x) * sx,
+            "y0": (st["y0"] - vb_y) * sy,
+            "x1": (st["x1"] - vb_x) * sx,
+            "y1": (st["y1"] - vb_y) * sy,
+        }
+        for st in svg_texts
+    ]
+    pairs = []
+    for ri, rt in enumerate(ref_texts):
+        b = rt["bbox"]
+        rb = {"x0": b["x"], "y0": b["y"], "x1": b["x"] + b["width"], "y1": b["y"] + b["height"]}
+        rcx, rcy = (rb["x0"] + rb["x1"]) / 2.0, (rb["y0"] + rb["y1"]) / 2.0
+        for si, st in enumerate(scaled_texts):
+            scx, scy = (st["x0"] + st["x1"]) / 2.0, (st["y0"] + st["y1"]) / 2.0
+            iou = bbox_iou(rb, st)
+            dist = math.hypot(scx - rcx, scy - rcy)
+            if iou > 0.05 or dist <= center_tol:
+                pairs.append((-iou, dist, ri, si))
+    pairs.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    used_rt, used_st = set(), set()
+    for _, _, ri, si in pairs:
+        if ri in used_rt or si in used_st:
+            continue
+        used_rt.add(ri)
+        used_st.add(si)
+    return {
+        "reference_text_count": len(ref_texts),
+        "svg_text_count": len(scaled_texts),
+        "matched_text_count": len(used_rt),
+        "text_match_rate": round(len(used_rt) / len(ref_texts), 4) if ref_texts else 1.0,
     }
 
 
@@ -2067,6 +2353,7 @@ def compare_svg_to_reference(
         measurements = measure_image(reference_path, spec_path=spec_path)
     ref_w = float(measurements["canvas"]["width_px"])
     ref_h = float(measurements["canvas"]["height_px"])
+    max_side = max(ref_w, ref_h)
     ref_aspect = ref_w / max(1.0, ref_h)
     svg = extract_svg_geometry(svg_path)
     svg_aspect = float(svg["width"]) / max(1e-9, float(svg["height"]))
@@ -2136,6 +2423,8 @@ def compare_svg_to_reference(
     edge_max_errors = []
     fill_des = []
     spec_des = []
+    expected_spec_des = []
+    colour_mismatch_boxes = []
     ious = []
     for iou, rb, sb in sorted(matches, key=lambda m: m[1]["id"]):
         errors = [
@@ -2155,18 +2444,26 @@ def compare_svg_to_reference(
         spec_de = None
         spec_name = None
         spec_hex = None
-        if palette_entries and sb["fill_rgb"] is not None:
-            best = None
-            best_de = float("inf")
-            for entry in palette_entries:
-                de = float(delta_e76(sb["fill_rgb"], entry["rgb"]))
-                if de < best_de:
-                    best_de = de
-                    best = entry
-            spec_de = float(best_de)
-            spec_des.append(spec_de)
-            spec_name = best["spec_name"]
-            spec_hex = best["hex"]
+        expected_de = None
+        expected_name = None
+        expected_hex = None
+        if palette_entries:
+            # Map the REFERENCE box colour (not the candidate SVG colour) to determine
+            # this box's expected canonical palette slot. That allows legitimate R8 drift
+            # recovery (#5190FB -> #0072B2) while blocking cross-slot swaps (#5190FB -> #D55E00).
+            ref_best = min(palette_entries, key=lambda entry: float(delta_e76(rb["fill_rgb"], entry["rgb"])))
+            expected_name = ref_best["spec_name"]
+            expected_hex = ref_best["hex"]
+            if sb["fill_rgb"] is not None:
+                expected_de = float(delta_e76(sb["fill_rgb"], ref_best["rgb"]))
+                expected_spec_des.append(expected_de)
+                svg_best = min(palette_entries, key=lambda entry: float(delta_e76(sb["fill_rgb"], entry["rgb"])))
+                spec_de = float(delta_e76(sb["fill_rgb"], svg_best["rgb"]))
+                spec_des.append(spec_de)
+                spec_name = svg_best["spec_name"]
+                spec_hex = svg_best["hex"]
+                if fill_de is not None and fill_de > float(max_delta_e) and expected_de > 4.0:
+                    colour_mismatch_boxes.append(rb["id"])
         ious.append(float(iou))
         per_box.append(
             {
@@ -2183,8 +2480,31 @@ def compare_svg_to_reference(
                 "spec_palette_delta_e": round(spec_de, 3) if spec_de is not None else None,
                 "nearest_spec_name": spec_name,
                 "snapped_palette_hex": spec_hex,
+                "expected_spec_name": expected_name,
+                "expected_spec_hex": expected_hex,
+                "expected_spec_delta_e": round(expected_de, 3) if expected_de is not None else None,
             }
         )
+
+    conn_stats = _match_connectors_and_arrows(
+        measurements.get("connectors", []),
+        svg["connectors"],
+        svg["arrowheads"],
+        sx,
+        sy,
+        vb_x,
+        vb_y,
+        max_side,
+    )
+    text_stats = _match_text_regions(
+        measurements.get("text_regions", []),
+        svg["texts"],
+        sx,
+        sy,
+        vb_x,
+        vb_y,
+        max_side,
+    )
 
     reference_count = len(ref_boxes)
     svg_count = len(svg_boxes)
@@ -2198,10 +2518,11 @@ def compare_svg_to_reference(
     mean_bbox_err = float(np.mean(edge_max_errors)) if edge_max_errors else 0.0
     max_bbox_err = float(np.max(edge_max_errors)) if edge_max_errors else 0.0
     mean_edge_err = float(np.mean(edge_mean_errors)) if edge_mean_errors else 0.0
-    mean_bbox_err_norm = mean_bbox_err / max(ref_w, ref_h)
+    mean_bbox_err_norm = mean_bbox_err / max_side
     mean_fill_de = float(np.mean(fill_des)) if fill_des else 0.0
     max_fill_de = float(np.max(fill_des)) if fill_des else 0.0
     spec_palette_max_de = float(np.max(spec_des)) if spec_des else None
+    expected_spec_max_de = float(np.max(expected_spec_des)) if expected_spec_des else None
 
     fail_reasons = []
     if aspect_rel_err > 0.05:
@@ -2210,19 +2531,28 @@ def compare_svg_to_reference(
         fail_reasons.append("match_rate")
     if mean_bbox_err_norm > float(max_bbox_err_frac):
         fail_reasons.append("bbox_error")
-    colour_exempt = (
-        spec_path is not None
-        and spec_palette_max_de is not None
-        and spec_palette_max_de <= 4.0
-        and len(spec_des) == matched_count
-        and matched_count > 0
-    )
-    if mean_fill_de > float(max_delta_e) and not colour_exempt:
+    if palette_entries:
+        if colour_mismatch_boxes:
+            fail_reasons.append("fill_delta_e")
+            fail_reasons.append("spec_colour_slot_mismatch")
+    elif mean_fill_de > float(max_delta_e):
         fail_reasons.append("fill_delta_e")
+    if conn_stats["reference_connector_count"] > 0 and conn_stats["connector_match_rate"] < 0.70:
+        fail_reasons.append("connector_match_rate")
+    if conn_stats["reference_arrow_count"] > 0 and conn_stats["arrow_match_rate"] < 0.70:
+        fail_reasons.append("arrow_match_rate")
+    if text_stats["reference_text_count"] > 0 and text_stats["text_match_rate"] < 0.70:
+        fail_reasons.append("text_match_rate")
 
     if fail_reasons:
         status = "FAIL"
-    elif match_rate < 0.90 or max_bbox_err > 10.0:
+    elif (
+        match_rate < 0.90
+        or max_bbox_err > 10.0
+        or conn_stats["connector_match_rate"] < 0.90
+        or conn_stats["arrow_match_rate"] < 0.90
+        or text_stats["text_match_rate"] < 0.90
+    ):
         status = "WARN"
     else:
         status = "PASS"
@@ -2238,6 +2568,8 @@ def compare_svg_to_reference(
         "svg_box_count": svg_count,
         "matched_box_count": matched_count,
         "match_rate": round(match_rate, 4),
+        **conn_stats,
+        **text_stats,
         "mean_iou": round(mean_iou, 4),
         "min_iou": round(min_iou, 4),
         "mean_bbox_err_px": round(mean_bbox_err, 3),
@@ -2247,9 +2579,13 @@ def compare_svg_to_reference(
         "mean_fill_delta_e": round(mean_fill_de, 3),
         "max_fill_delta_e": round(max_fill_de, 3),
         "spec_palette_max_delta_e": round(spec_palette_max_de, 3) if spec_palette_max_de is not None else None,
+        "expected_spec_max_delta_e": round(expected_spec_max_de, 3) if expected_spec_max_de is not None else None,
+        "colour_mismatch_boxes": colour_mismatch_boxes,
         "thresholds": {
             "max_bbox_err_frac": float(max_bbox_err_frac),
             "max_delta_e": float(max_delta_e),
+            "min_match_rate": 0.70,
+            "expected_spec_delta_e_tol": 4.0,
         },
         "per_box_matches": per_box,
         "method_guard": {
@@ -2332,16 +2668,22 @@ def main(argv=None):
         if args.report:
             write_json(args.report, report)
         print(
-            "FIDELITY|status={}|matched={}/{}|mean_iou={}|mean_err_px={}|mean_de={}".format(
+            "FIDELITY|status={}|matched={}/{}|conns={}/{}|arrows={}/{}|texts={}/{}|mean_iou={}|mean_err_px={}|mean_de={}".format(
                 report["status"],
                 report["matched_box_count"],
                 report["reference_box_count"],
+                report["matched_connector_count"],
+                report["reference_connector_count"],
+                report["matched_arrow_count"],
+                report["reference_arrow_count"],
+                report["matched_text_count"],
+                report["reference_text_count"],
                 report["mean_iou"],
                 report["mean_bbox_err_px"],
                 report["mean_fill_delta_e"],
             )
         )
-        return 1 if report["status"] == "FAIL" else 0
+        return 2 if report["status"] == "FAIL" else 0
     except Exception as exc:  # CLI boundary: invalid inputs must be concise non-zero failures.
         print(f"ERROR|{exc}", file=sys.stderr)
         return 2

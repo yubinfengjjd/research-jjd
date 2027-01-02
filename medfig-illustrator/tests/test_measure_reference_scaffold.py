@@ -126,7 +126,7 @@ def write_reference(path):
     im.save(path)
 
 
-def accurate_svg(boxes_shift=0, aspect=False):
+def accurate_svg(boxes_shift=0, aspect=False, include_arrows=True, include_text=True):
     canvas = 'width="600" height="600" viewBox="0 0 600 600"' if aspect else 'width="1200" height="800" viewBox="0 0 1200 800"'
     pieces = [
         f'<svg xmlns="http://www.w3.org/2000/svg" {canvas}>',
@@ -145,6 +145,36 @@ def accurate_svg(boxes_shift=0, aspect=False):
         pieces.append(
             f'<rect id="{eid}" x="{x + boxes_shift}" y="{y}" width="{w}" height="{h}" fill="{fill}"{extra}/>'
         )
+    if include_arrows:
+        arrows = [
+            ("arrow-1", 340, 155, 420, 155),
+            ("arrow-2", 690, 155, 770, 155),
+            ("arrow-3", 360, 445, 420, 445),
+        ]
+        for aid, x0, y0, x1, y1 in arrows:
+            sx0, sx1 = x0 + boxes_shift, x1 + boxes_shift
+            pieces.append(
+                f'<line id="{aid}-shaft" x1="{sx0}" y1="{y0}" x2="{sx1 - 11}" y2="{y1}" '
+                'stroke="#4D4D4D" stroke-width="3" data-collision-role="connector"/>'
+            )
+            pieces.append(
+                f'<polygon id="{aid}-head" points="{sx1},{y1} {sx1 - 11},{y1 - 7} {sx1 - 11},{y1 + 7}" '
+                'fill="#4D4D4D" data-collision-role="arrow"/>'
+            )
+    if include_text:
+        labels = [
+            ("txt-a", 205, 159, "middle", 18, "Cohort selection"),
+            ("txt-b", 555, 162, "middle", 18, "Model training"),
+            ("txt-c", 905, 163, "middle", 18, "Risk prediction"),
+            ("txt-pipe", 120, 362, "start", 18, "Training pipeline"),
+            ("txt-ca", 240, 451, "middle", 16, "Feature encoder"),
+            ("txt-cb", 540, 451, "middle", 16, "Outcome head"),
+        ]
+        for tid, tx, ty, anchor, fsize, text in labels:
+            pieces.append(
+                f'<text id="{tid}" x="{tx + boxes_shift}" y="{ty}" text-anchor="{anchor}" '
+                f'font-family="Arial" font-size="{fsize}" fill="#333333">{text}</text>'
+            )
     pieces.append("</svg>")
     return "\n".join(pieces) + "\n"
 
@@ -374,10 +404,69 @@ class PaletteAndCompareTest(unittest.TestCase):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["matched_box_count"], 7)
+        self.assertEqual(report["matched_connector_count"], 3)
+        self.assertEqual(report["matched_arrow_count"], 3)
+        self.assertEqual(report["matched_text_count"], 6)
         self.assertGreaterEqual(report["mean_iou"], 0.90)
         self.assertLessEqual(report["mean_bbox_err_px"], 3.5)
         self.assertLessEqual(report["mean_fill_delta_e"], 2.5)
         self.assertIn("FIDELITY|status=PASS", proc.stdout)
+
+    def test_compare_missing_arrows_and_text_fails_red_light(self):
+        reference = self.tmp / "reference.png"
+        write_reference(reference)
+        svg = self.tmp / "missing-all.svg"
+        svg.write_text(accurate_svg(include_arrows=False, include_text=False), encoding="utf-8")
+        report_path = self.tmp / "missing-all-report.json"
+        proc = run_cli([
+            "compare",
+            "--reference", str(reference),
+            "--svg", str(svg),
+            "--report", str(report_path),
+        ])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("connector_match_rate", report["fail_reasons"])
+        self.assertIn("arrow_match_rate", report["fail_reasons"])
+        self.assertIn("text_match_rate", report["fail_reasons"])
+
+    def test_compare_missing_text_only_fails_red_light(self):
+        reference = self.tmp / "reference.png"
+        write_reference(reference)
+        svg = self.tmp / "missing-text.svg"
+        svg.write_text(accurate_svg(include_arrows=True, include_text=False), encoding="utf-8")
+        report_path = self.tmp / "missing-text-report.json"
+        proc = run_cli([
+            "compare",
+            "--reference", str(reference),
+            "--svg", str(svg),
+            "--report", str(report_path),
+        ])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("text_match_rate", report["fail_reasons"])
+        self.assertNotIn("connector_match_rate", report["fail_reasons"])
+
+    def test_compare_missing_arrows_only_fails_red_light(self):
+        reference = self.tmp / "reference.png"
+        write_reference(reference)
+        svg = self.tmp / "missing-arrows.svg"
+        svg.write_text(accurate_svg(include_arrows=False, include_text=True), encoding="utf-8")
+        report_path = self.tmp / "missing-arrows-report.json"
+        proc = run_cli([
+            "compare",
+            "--reference", str(reference),
+            "--svg", str(svg),
+            "--report", str(report_path),
+        ])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("connector_match_rate", report["fail_reasons"])
+        self.assertIn("arrow_match_rate", report["fail_reasons"])
+        self.assertNotIn("text_match_rate", report["fail_reasons"])
 
     def test_compare_r8_intentional_recolor_passes_with_spec(self):
         reference = self.tmp / "drifted-blue.png"
@@ -398,6 +487,32 @@ class PaletteAndCompareTest(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertGreater(report["mean_fill_delta_e"], 12.0)
         self.assertLessEqual(report["spec_palette_max_delta_e"], 3.0)
+        self.assertLessEqual(report["expected_spec_max_delta_e"], 3.0)
+        self.assertEqual(report["colour_mismatch_boxes"], [])
+
+    def test_compare_swapped_canonical_colour_fails_red_light_with_spec(self):
+        reference = self.tmp / "drifted-blue.png"
+        write_blue_reference(reference, fill="#5190FB")
+        spec = self.write_spec_file()
+        svg = self.tmp / "swapped-orange.svg"
+        # #D55E00 IS in palette_spec.yaml (accents.orange), but box_01 in the reference
+        # is drifted blue (#5190FB -> expected methods.blue #0072B2). Cross-slot swap must FAIL.
+        svg.write_text(blue_svg("#D55E00"), encoding="utf-8")
+        report_path = self.tmp / "swapped-report.json"
+        proc = run_cli([
+            "compare",
+            "--reference", str(reference),
+            "--svg", str(svg),
+            "--spec", str(spec),
+            "--report", str(report_path),
+        ])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("fill_delta_e", report["fail_reasons"])
+        self.assertIn("spec_colour_slot_mismatch", report["fail_reasons"])
+        self.assertEqual(report["colour_mismatch_boxes"], ["box_01"])
+        self.assertGreater(report["expected_spec_max_delta_e"], 100.0)
 
     def test_compare_shifted_svg_fails_red_light(self):
         reference = self.tmp / "reference.png"
@@ -411,7 +526,7 @@ class PaletteAndCompareTest(unittest.TestCase):
             "--svg", str(svg),
             "--report", str(report_path),
         ])
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "FAIL")
 
@@ -427,7 +542,7 @@ class PaletteAndCompareTest(unittest.TestCase):
             "--svg", str(svg),
             "--report", str(report_path),
         ])
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("fill_delta_e", report["fail_reasons"])
@@ -444,7 +559,7 @@ class PaletteAndCompareTest(unittest.TestCase):
             "--svg", str(svg),
             "--report", str(report_path),
         ])
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("aspect_rel_err", report["fail_reasons"])
